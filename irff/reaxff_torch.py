@@ -233,7 +233,6 @@ class ReaxFF_nn(nn.Module):
       # for st in self.strcs:
       self._ensure_param_device(self.device[st])
       self.get_bond_energy(st)      # get bond energy for every structure
-      self.get_bond_energy(st)      # get bond energy for every structure
       self.get_atomic_energy(st)
       self.get_threebody_energy(st)
       self.get_fourbody_energy(st)
