@@ -1,3 +1,4 @@
+import itertools
 import json as js
 import numpy as np
 from ase import Atoms
@@ -25,6 +26,18 @@ except ImportError:
 # smaller groups keep the same math but bound the peak GPU memory, since every
 # intermediate would otherwise be retained by autograd for the force backward.
 SHIFT_CHUNK = 9
+
+# Sparse long-range prototype: evaluate VDW/Coulomb only on the (frame,i,j,
+# shift) triplets that can be inside the cutoff, instead of all 27*n*n pairs.
+# Set False to fall back to the dense chunked path (SHIFT_CHUNK above).
+SPARSE_VDW = True
+# Same idea for hydrogen bonds: rtaper(rik, hbshort, hblong) is exactly zero
+# for rik > hblong, so only those triplets need to be evaluated.
+SPARSE_HB = True
+# Slack (Angstrom) added to vdwcut when building the triplet table. Only needs
+# to cover float64 round-off between the numpy table build and the torch
+# forward; the exact r<=vdwcut mask is still applied at runtime.
+VDW_TABLE_MARGIN = 0.05
 
 def rtaper(r,rmin=0.001,rmax=0.002):
     ''' taper function for bond-order '''
@@ -895,6 +908,95 @@ class ReaxFF_nn(nn.Module):
                for i in (-1,0,1) for j in (-1,0,1) for k in (-1,0,1)], dim=0)  # [27,batch,1,1,3]
       return self.cell_shifts[st]
 
+  def build_vdw_triplets(self):
+      ''' Precompute the (frame,i,j,shift) triplets that can contribute to VDW.
+
+      The training coordinates are fixed (self.x[st] is a plain tensor, not an
+      nn.Parameter -- only the force field parameters are optimised), so this
+      table is built once at init and stays valid for the whole run. A small
+      margin above vdwcut guards against floating point differences between
+      this numpy build and the torch forward dropping a pair; the exact
+      r <= vdwcut mask is still applied at runtime.
+
+      The shift order matches get_cell_shifts (itertools.product of -1,0,1),
+      and the i<=j / i<j split reproduces triu(diagonal=0/1) in the dense path.
+      '''
+      margin = VDW_TABLE_MARGIN
+      for st in self.strcs:
+          # Reuse exactly the same expressions as get_bond_energy/fvr, so the
+          # table's distances match the runtime self.vr[st] bit-for-bit.
+          with torch.no_grad():
+              xf  = torch.matmul(self.x[st], self.rcell[st][:,0])
+              vrf = fvr(xf)
+              vrf = torch.where(vrf-0.5>0, vrf-1.0, vrf)
+              vrf = torch.where(vrf+0.5<0, vrf+1.0, vrf)
+              vr  = torch.matmul(vrf, self.cell[st]).cpu().numpy()  # [batch,n,n,3]
+          cell = self.cell[st].detach().cpu().numpy()[:,0]      # [batch,3,3]
+          n    = vr.shape[1]
+          bs, ii, jj, sv = [], [], [], []
+          for t,(a,b_,c) in enumerate(itertools.product((-1,0,1),repeat=3)):
+              shift = a*cell[:,0,:] + b_*cell[:,1,:] + c*cell[:,2,:]  # [batch,3]
+              r = np.sqrt(np.sum((vr + shift[:,None,None,:])**2, axis=3) + 1e-8)
+              tri = np.triu(np.ones((n,n), dtype=bool), 0 if t<13 else 1)
+              ok = (r > 1e-7) & (r <= self.vdwcut + margin) & tri
+              bb, i_, j_ = np.nonzero(ok)
+              bs.append(bb.astype(np.int64))
+              ii.append(i_.astype(np.int64))
+              jj.append(j_.astype(np.int64))
+              sv.append(shift[bb])
+          dev = self.device[st]
+          self.vdw_trip[st] = {
+              'b': torch.tensor(np.concatenate(bs), dtype=torch.long, device=dev),
+              'i': torch.tensor(np.concatenate(ii), dtype=torch.long, device=dev),
+              'j': torch.tensor(np.concatenate(jj), dtype=torch.long, device=dev),
+              's': torch.tensor(np.concatenate(sv), dtype=self.x[st].dtype, device=dev),
+          }
+
+  def build_hb_triplets(self):
+      ''' Precompute (frame,hb,shift) triplets whose rik can be inside hblong.
+
+      rtaper(rik, hbshort, hblong) is exactly 0 for rik > hblong, so those
+      triples contribute nothing. Coordinates are fixed during training, so
+      this table is built once. Table entries are keyed by hb type, matching
+      the existing per-type loop in get_hb_energy.
+      '''
+      margin = VDW_TABLE_MARGIN
+      for st in self.strcs:
+          with torch.no_grad():
+              xf  = torch.matmul(self.x[st], self.rcell[st][:,0])
+              vrf = fvr(xf)
+              vrf = torch.where(vrf-0.5>0, vrf-1.0, vrf)
+              vrf = torch.where(vrf+0.5<0, vrf+1.0, vrf)
+              vr  = torch.matmul(vrf, self.cell[st]).cpu().numpy()  # [batch,n,n,3]
+          cell = self.cell[st].detach().cpu().numpy()[:,0]
+          dev  = self.device[st]
+          self.hb_trip[st] = {}
+          for hb in self.hbs:
+              if self.nhb[st][hb]==0:
+                 continue
+              hi = np.asarray(self.hb_i[st][hb], dtype=np.int64).reshape(-1)
+              hj = np.asarray(self.hb_j[st][hb], dtype=np.int64).reshape(-1)
+              hk = np.asarray(self.hb_k[st][hb], dtype=np.int64).reshape(-1)
+              nh = len(hi)
+              vik0 = vr[:,hi,hj,:] + vr[:,hj,hk,:]          # [batch,nh,3]
+              bs, hs, bi, bj, bk, sv = [],[],[],[],[],[]
+              for (a,b_,c) in itertools.product((-1,0,1),repeat=3):
+                  shift = a*cell[:,0,:] + b_*cell[:,1,:] + c*cell[:,2,:]
+                  rik = np.sqrt(np.sum((vik0 + shift[:,None,:])**2, axis=2) + 1e-8)
+                  bb, hh = np.nonzero(rik <= self.hblong + margin)
+                  bs.append(bb.astype(np.int64)); hs.append(hh.astype(np.int64))
+                  bi.append(hi[hh]); bj.append(hj[hh]); bk.append(hk[hh])
+                  sv.append(shift[bb])
+              self.hb_trip[st][hb] = {
+                  'b' : torch.tensor(np.concatenate(bs), dtype=torch.long, device=dev),
+                  'h' : torch.tensor(np.concatenate(hs), dtype=torch.long, device=dev),
+                  'bi': torch.tensor(np.concatenate(bi), dtype=torch.long, device=dev),
+                  'bj': torch.tensor(np.concatenate(bj), dtype=torch.long, device=dev),
+                  'bk': torch.tensor(np.concatenate(bk), dtype=torch.long, device=dev),
+                  's' : torch.tensor(np.concatenate(sv), dtype=self.x[st].dtype, device=dev),
+                  'nh': nh,
+              }
+
   def get_vdw_energy(self,st):
       # Evdw/Ecoul overwritten below, no need to pre-allocate
       
@@ -918,6 +1020,33 @@ class ReaxFF_nn(nn.Module):
       #   gammaw = sqrt(P*gammaw x P*gammaw);  rr = r^vdw1 + (1/gammaw)^vdw1
       gammaw        = torch.sqrt(torch.unsqueeze(self.P[st]['gammaw'],1)*torch.unsqueeze(self.P[st]['gammaw'],2))
       inv_gammaw_vdw1= torch.pow(torch.div(1.0,gammaw), self.p['vdw1'])
+
+      if SPARSE_VDW and st in self.vdw_trip:
+          tr = self.vdw_trip[st]
+          b, i, j, sh = tr['b'], tr['i'], tr['j'], tr['s']
+          n = self.natom[st]
+          vr_p = self.vr[st][b,i,j] + sh                  # [ntrip,3]
+          r    = torch.sqrt(torch.sum(torch.square(vr_p),1) + 0.00000001)
+          r3   = torch.pow(r+0.00000001,3.0)
+          fv   = torch.where(torch.logical_and(r>0.0000001,r<=self.vdwcut),1.0,0.0)
+          tp   = self.get_tap(r)
+
+          rr   = torch.pow(r,self.p['vdw1']) + inv_gammaw_vdw1[0,i,j]
+          f_13 = torch.pow(rr, torch.div(1.0,self.p['vdw1']))
+          expvdw1 = torch.exp(0.5*self.P[st]['alfa'][0,i,j]*(1.0 - torch.div(f_13, 2.0*self.P[st]['rvdw'][0,i,j])))
+          expvdw2 = torch.square(expvdw1)
+          evdw_p  = fv*tp*self.P[st]['Devdw'][0,i,j]*(expvdw2-2.0*expvdw1)
+          rth     = torch.pow(r3+gm3[0,i,j],1.0/3.0)
+          ecoul_p = torch.div(fv*tp*self.q[st][b,i,j], rth)
+
+          flat = (b*n + i)*n + j
+          size = self.batch[st]*n*n
+          zeros = torch.zeros(size, device=self.device[st], dtype=evdw_p.dtype)
+          self.Evdw[st]  = zeros.index_add(0, flat, evdw_p).view(self.batch[st],n,n)
+          self.Ecoul[st] = zeros.index_add(0, flat, ecoul_p).view(self.batch[st],n,n)
+          self.evdw[st]  = torch.sum(self.Evdw[st],  dim=[1,2])
+          self.ecoul[st] = torch.sum(self.Ecoul[st], dim=[1,2])
+          return
 
       # OPTIMIZATION 1 vectorized all 27 cell shifts into one batched tensor,
       # but that materialises [27,batch,n,n,3] intermediates (~3 GiB for a
@@ -967,6 +1096,39 @@ class ReaxFF_nn(nn.Module):
       self.ehb[st]  = torch.tensor(0.0,device=self.device[st])
       self.Ehb[st]  = torch.tensor(0.0,device=self.device[st])
       Ehb           = []
+
+      if SPARSE_HB and st in self.hb_trip:
+          for hb in self.hbs:
+              if self.nhb[st][hb]==0:
+                 continue
+              tr = self.hb_trip[st][hb]
+              b, h, bi, bj, bk, sh = tr['b'],tr['h'],tr['bi'],tr['bj'],tr['bk'],tr['s']
+              nh = tr['nh']
+              bo   = self.bo0[st][b,bi,bj]
+              fhb_ = self.fhb[st][b,bi,bj]
+              rij  = self.r[st][b,bi,bj]
+              vrij = self.vr[st][b,bi,bj]
+              vrjk = self.vr[st][b,bj,bk] + sh
+              rjk2 = torch.sum(torch.square(vrjk),1)
+              rjk  = torch.sqrt(rjk2+0.00000001)
+              vrik = vrij + vrjk
+              rik2 = torch.sum(torch.square(vrik),1)
+              rik  = torch.sqrt(rik2+0.00000001)
+              cos_th = (torch.square(rij)+rjk2-rik2)/(2.0*rij*rjk)
+              hbthe  = 0.5-0.5*cos_th
+              frhb   = rtaper(rik,rmin=self.hbshort,rmax=self.hblong)
+              exphb1 = 1.0-torch.exp(-self.p['hb1_'+hb]*bo)
+              hbsum  = torch.div(self.p['rohb_'+hb],rjk)+torch.div(rjk,self.p['rohb_'+hb])-2.0
+              exphb2 = torch.exp(-self.p['hb2_'+hb]*hbsum)
+              sin4   = torch.square(hbthe)
+              e      = fhb_*frhb*self.p['Dehb_'+hb]*exphb1*exphb2*sin4
+              flat   = b*nh + h
+              zeros  = torch.zeros(self.batch[st]*nh, device=self.device[st], dtype=e.dtype)
+              Ehb.append(zeros.index_add(0, flat, e).view(self.batch[st],nh))
+          if Ehb:
+             self.Ehb[st] = torch.cat(Ehb,dim=1)
+             self.ehb[st] = torch.sum(self.Ehb[st],1)
+          return
 
       # 27 shift vectors as [27,batch,1,1,3]; hb coords [batch,n_hb,1,3]
       # so vrjk = vrjk0[1,batch,n_hb,1,3] + shifts[27,batch,1,1,3] -> [27,batch,n_hb,1,3]
@@ -1753,6 +1915,13 @@ class ReaxFF_nn(nn.Module):
       self.evdw,self.Evdw               = {},{}
       self.ecoul,self.Ecoul             = {},{}
       self.ehb,self.Ehb                 = {},{}
+
+      self.vdw_trip = {}
+      self.hb_trip  = {}
+      if SPARSE_VDW:
+         self.build_vdw_triplets()
+      if SPARSE_HB:
+         self.build_hb_triplets()
 
   def run(self,step=1000):
       optimizer = torch.optim.Adam(self.parameters(), lr=0.0001 )
