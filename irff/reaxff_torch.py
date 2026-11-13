@@ -22,11 +22,13 @@ except ImportError:
 
 def rtaper(r,rmin=0.001,rmax=0.002):
     ''' taper function for bond-order '''
-    r3    = torch.where(r<rmin,torch.full_like(r,1.0),torch.zeros_like(r)) # r > rmax then 1 else 0
+    # 0-dim scalars keep r's dtype/device without allocating full-size constant tensors
+    one, zero = r.new_ones(()), r.new_zeros(())
+    r3    = torch.where(r<rmin,one,zero) # r > rmax then 1 else 0
 
     ok    = torch.logical_and(r<=rmax,r>rmin)     # rmin < r < rmax  = r else 0
-    r2    = torch.where(ok,r,torch.zeros_like(r))
-    r20   = torch.where(ok,torch.full_like(r,1.0),torch.zeros_like(r))
+    r2    = torch.where(ok,r,zero)
+    r20   = torch.where(ok,one,zero)
 
     rterm = 1.0/(rmax-rmin)**3.0
     rm    = rmax*r20
@@ -37,11 +39,12 @@ def rtaper(r,rmin=0.001,rmax=0.002):
 
 def taper(r,rmin=0.001,rmax=0.002):
     ''' taper function for bond-order '''
-    r3    = torch.where(r>rmax,torch.full_like(r,1.0),torch.zeros_like(r)) # r > rmax then 1 else 0
+    one, zero = r.new_ones(()), r.new_zeros(())
+    r3    = torch.where(r>rmax,one,zero) # r > rmax then 1 else 0
 
     ok    = torch.logical_and(r<=rmax,r>rmin)      # rmin < r < rmax  = r else 0
-    r2    = torch.where(ok,r,torch.zeros_like(r))
-    r20   = torch.where(ok,torch.full_like(r,1.0),torch.zeros_like(r))
+    r2    = torch.where(ok,r,zero)
+    r20   = torch.where(ok,one,zero)
 
     rterm = 1.0/(rmin-rmax)**3.0
     rm    = rmin*r20
@@ -63,18 +66,17 @@ def fr(vr):
 
 def DIV(y,x):
     xok = (x!=0.0)
-    f = lambda x: y/x
-    safe_x = torch.where(xok,x,torch.full_like(x,1.0))
-    return torch.where(xok, f(safe_x), torch.full_like(x,0.0))
+    safe_x = torch.where(xok,x,x.new_ones(()))
+    return torch.where(xok, y/safe_x, x.new_zeros(()))
 
 def DIV_IF(y,x):
     xok = (x!=0.0)
-    f = lambda x: y/x
-    safe_x = torch.where(xok,x,torch.full_like(x,0.00000001))
-    return torch.where(xok, f(safe_x), f(safe_x))
+    # both branches of the original torch.where were identical: y/safe_x
+    safe_x = torch.where(xok,x,x.new_full((),0.00000001))
+    return y/safe_x
 
 def relu(x):
-    return torch.where(x>0.0,x,torch.full_like(x,0.0))  
+    return torch.where(x>0.0,x,x.new_zeros(()))
 
 def fmessage(pre,bd,x,m,layer=5):
     ''' Dimention: (nbatch,3) input = 3
@@ -219,15 +221,18 @@ class ReaxFF_nn(nn.Module):
                     self.eself[st] + self.zpe[st]     )
       
   def _ensure_param_device(self, device):
-      ''' one-time transfer all NN params to target device (avoids hundreds of per-call checks) '''
-      for key in self.m:
-          if isinstance(self.m[key], list):
-              for i in range(len(self.m[key])):
-                  if self.m[key][i].device != device:
-                      self.m[key][i] = self.m[key][i].to(device)
-          elif isinstance(self.m[key], torch.Tensor):
-              if self.m[key].device != device:
-                  self.m[key] = self.m[key].to(device)
+      ''' Move the NN parameters to `device` when the target device changes.
+
+      nn.Module.to() updates Parameters in place (so the optimizer keeps valid
+      references) and also reaches the nn.ParameterList entries used for the
+      hidden layers -- an isinstance(..., list) check misses those, because
+      ParameterList is not a list subclass.
+      '''
+      if not hasattr(self,'m'):
+         return
+      if self._m_device != device:
+         self.m.to(device)
+         self._m_device = device
 
   def forward(self,st):
       # for st in self.strcs:
@@ -245,19 +250,31 @@ class ReaxFF_nn(nn.Module):
 
   def get_loss(self,st):
       ''' compute loss '''
-      loss = nn.MSELoss(reduction='sum')
-      self.loss_e = torch.tensor(0.0,device=self.device['diff'])
-      self.loss_f = torch.tensor(0.0,device=self.device['diff'])
-      self.loss_f.requires_grad_(True)
-      self.loss_e.requires_grad_(True)
-      # for st in self.strcs:
+      mse = nn.functional.mse_loss
       weight_e = self.weight_energy['others'] if st not in self.weight_energy else self.weight_energy[st]
-      self.loss_e = self.loss_e + loss(self.E[st], self.dft_energy[st])*weight_e
+      self.loss_e = mse(self.E[st], self.dft_energy[st], reduction='sum')*weight_e
+      self.loss_f = torch.tensor(0.0,device=self.device['diff'])
       if self.dft_forces[st] is not None:
          weight_f = self.weight_force['others'] if st not in self.weight_force else self.weight_force[st]
-         self.loss_f = self.loss_f + loss(self.force[st], self.dft_forces[st])*weight_f
-      self.loss_penalty = self.get_penalty(st)
-      return self.loss_e + self.loss_f + self.loss_penalty
+         self.loss_f = mse(self.force[st], self.dft_forces[st], reduction='sum')*weight_f
+
+      # get_penalty(st) holds the structure-dependent terms. The remaining
+      # penalty (BO cutoff + NN weight L2) depends only on the parameters, so
+      # it is evaluated once per epoch and added to the first batch only.
+      # Previously it was recomputed for every structure, which made the
+      # effective lambda_bd/lambda_reg strength grow linearly with the number
+      # of batches; evaluating it once keeps the strength independent of the
+      # dataset size. clamp() marks the epoch boundary; train.py iterates
+      # self.strcs in order.
+      data_pen = self.get_penalty(st)
+      if st == self.strcs[0] or not self._param_penalty_applied:
+         param = self.get_penalty_parameter()
+         self._param_penalty_value = param.detach()   # no sync: train.py syncs on loss_penalty.item()
+         self._param_penalty_applied = True
+         self.loss_penalty = data_pen + param
+         return self.loss_e + self.loss_f + data_pen + param
+      self.loss_penalty = data_pen.detach() + self._param_penalty_value
+      return self.loss_e + self.loss_f + data_pen
 
   def get_forces(self,st):
       ''' compute forces with autograd method '''
@@ -274,12 +291,15 @@ class ReaxFF_nn(nn.Module):
       # print(self.force[st].shape)
 
   def get_bond_energy(self,st):
-      vr          = fvr(self.x[st])
-      vrf         = torch.matmul(vr,self.rcell[st])
+      # Convert to fractional coordinates first (a small [batch,natom,3]
+      # matmul), then take pair differences. Equivalent to fvr(x)@rcell, but
+      # avoids one full [batch,natom,natom,3] batched matmul and its temporary.
+      xf          = torch.matmul(self.x[st],self.rcell[st][:,0])
+      vrf         = fvr(xf)
       vrf         = torch.where(vrf-0.5>0,vrf-1.0,vrf)
-      vrf         = torch.where(vrf+0.5<0,vrf+1.0,vrf) 
+      vrf         = torch.where(vrf+0.5<0,vrf+1.0,vrf)
       self.vr[st] = torch.matmul(vrf,self.cell[st])
-      self.r[st]  = torch.sqrt(torch.sum(self.vr[st]*self.vr[st],dim=3) + 0.00000001) # 
+      self.r[st]  = torch.sqrt(torch.sum(self.vr[st]*self.vr[st],dim=3) + 0.00000001)
       
       self.get_bondorder_uc(st)
       self.message_passing(st)
@@ -781,13 +801,14 @@ class ReaxFF_nn(nn.Module):
       fz    = rij2+rjl2-ril2-2.0*rij*rjl*c_ijk*c_kjl
       fm    = rij*rjl*s_ijk*s_kjl
 
-      fm    = torch.where(torch.logical_and(fm<=0.000001,fm>=-0.000001),torch.full_like(fm,1.0),fm)
-      fac   = torch.where(torch.logical_and(fm<=0.000001,fm>=-0.000001),torch.full_like(fm,0.0),
-                                                                        torch.full_like(fm,1.0))
+      near  = torch.logical_and(fm<=0.000001,fm>=-0.000001)
+      fm    = torch.where(near,fm.new_ones(()),fm)
+      near2 = torch.logical_and(fm<=0.000001,fm>=-0.000001)  # note: uses the updated fm
+      fac   = torch.where(near2,fm.new_zeros(()),fm.new_ones(()))
       cos_w = 0.5*fz*fac/fm
       #cos_w= cos_w*ccijk*ccjkl
-      cos_w = torch.where(cos_w>0.9999999,torch.full_like(cos_w,0.999999),cos_w)   
-      cos_w = torch.where(cos_w<-0.9999999,torch.full_like(cos_w,-0.999999),cos_w)
+      cos_w = torch.where(cos_w>0.9999999,cos_w.new_full((),0.999999),cos_w)
+      cos_w = torch.where(cos_w<-0.9999999,cos_w.new_full((),-0.999999),cos_w)
       w= torch.acos(cos_w)
       cos2w = torch.cos(2.0*w)
       return w,cos_w,cos2w,s_ijk,s_jkl
@@ -1187,14 +1208,15 @@ class ReaxFF_nn(nn.Module):
          self.set_m()
 
   def clamp(self):
-      ''' clamp parameters '''
+      ''' clamp parameters (also marks the end of an epoch for get_loss) '''
       for k in self.pp:
           key = k.split('_')[0]
-          unit_ = self.unit if key in self.punit else 1.0 
+          unit_ = self.unit if key in self.punit else 1.0
           if k in self.ic.clip:
              self.pp[k].data = torch.clamp(self.pp[k].data,min=self.ic.clip[k][0]*unit_,max=self.ic.clip[k][1]*unit_)
           elif key in self.ic.clip:
              self.pp[k].data = torch.clamp(self.pp[k].data,min=self.ic.clip[key][0]*unit_,max=self.ic.clip[key][1]*unit_)
+      self._param_penalty_applied = False
 
   def init_bonds(self):
       self.bonds,self.offd,self.angs,self.torp,self.hbs = [],[],[],[],[]
@@ -1500,55 +1522,21 @@ class ReaxFF_nn(nn.Module):
     #              self.m[key].to(dev)  
 
   def get_penalty(self,st):
-      ''' adding some penalty term to pretain the phyical meaning '''
+      ''' structure-dependent penalty terms (called once per batch) '''
       penalty = torch.tensor(0.0,device=self.device['others'])
-      wb_p    = []
-      # if self.regularize_be:
-      wb_p.append('fe')
-      # if self.vdwnn and self.regularize_vdw:
-      #    wb_p.append('fv')
-      w_n     = ['wi','wo',]
-      b_n     = ['bi','bo']
-      layer   = {'fe':self.be_layer[1]}
-
-      wb_message = []
-      for t in range(1,self.messages+1):
-          wb_message.append('fm')          
-          layer['fm'] = self.mf_layer[1]  
-
       self.penalty_bop     = {}
       self.penalty_bo      = {}
       self.penalty_bo_rcut = {}
       self.penalty_be_cut  = {}
-      self.penalty_rcut    = {}
       self.penalty_ang     = {}
-      self.penalty_w       = torch.tensor(0.0,device=self.device['others'])
-      self.penalty_b       = torch.tensor(0.0,device=self.device['others'])
-      # self.rc_bo         = {}
-      for bd in self.bonds: 
-          atomi,atomj = bd.split('-') 
+      for bd in self.bonds:
           self.penalty_bop[bd]     = 0.0
           self.penalty_be_cut[bd]  = 0.0
           self.penalty_bo_rcut[bd] = 0.0
           self.penalty_bo[bd]      = 0.0
-          rr   = self.log_/self.p['bo1_'+bd] 
+          rr   = self.log_/self.p['bo1_'+bd]
           self.rc_bo[bd]=self.p['rosi_'+bd]*torch.pow(rr,1.0/self.p['bo2_'+bd])
-          
-          if self.fixrcbo:
-             rcut_si = torch.square(self.rc_bo[bd]-self.rcut[bd])
-          else:
-             rcut_si = torch.relu(self.rc_bo[bd]-self.rcut[bd])
 
-          rc_bopi = self.p['ropi_'+bd]*torch.pow(self.log_/self.p['bo3_'+bd],1.0/self.p['bo4_'+bd])
-          rcut_pi = torch.relu(rc_bopi-self.rcut[bd])
-
-          rc_bopp = self.p['ropp_'+bd]*torch.pow(self.log_/self.p['bo5_'+bd],1.0/self.p['bo6_'+bd])
-          rcut_pp = torch.relu(rc_bopp-self.rcut[bd])
-
-          self.penalty_rcut[bd] = rcut_si + rcut_pi + rcut_pp
-          penalty =  penalty + self.penalty_rcut[bd]*self.lambda_bd
- 
-          # for st in self.strcs:
           if self.nbd[st][bd]>0:       
              b_    = self.b[st][bd]
              bdid  = self.bdid[st][b_[0]:b_[1]]
@@ -1599,34 +1587,62 @@ class ReaxFF_nn(nn.Module):
           penalty  = penalty + self.penalty_bo_rcut[bd]*self.lambda_bd
           penalty  = penalty + self.penalty_bo[bd]*self.lambda_bd
 
-          # penalize term for regularization of the neural networs
-          if self.lambda_reg>0.000001:             # regularize to avoid overfit
-             for k in wb_p:
-                 for k_ in w_n:
-                     key     = k + k_ + '_' + bd
-                     self.penalty_w = self.penalty_w + torch.sum(torch.square(self.m[key]))
-                  
-                 for k_ in b_n:
-                     key     = k + k_ + '_' + bd
-                     self.penalty_b  = self.penalty_b + torch.sum(torch.square(self.m[key]))
-                 for l in range(layer[k]):                                               
-                     self.penalty_w = self.penalty_w + torch.sum(torch.square(self.m[k+'w_'+bd][l]))
-                     self.penalty_b = self.penalty_b + torch.sum(torch.square(self.m[k+'b_'+bd][l]))
+      return penalty
 
-      if self.lambda_reg>0.000001:                # regularize neural network
-         for sp in self.spec:
-             for k in wb_message:
+  def get_penalty_parameter(self):
+      ''' parameter-only penalty: BO cutoff terms + NN weight L2.
+
+      These terms do not depend on the structure, so get_loss() evaluates this
+      once per epoch (scaled by nstrc) instead of rebuilding the same graph for
+      every batch. Kept separate from get_penalty(st) for that reason.
+      '''
+      penalty   = torch.tensor(0.0,device=self.device['others'])
+      penalty_w = torch.tensor(0.0,device=self.device['others'])
+      penalty_b = torch.tensor(0.0,device=self.device['others'])
+      self.penalty_rcut = {}
+      w_n = ['wi','wo']
+      b_n = ['bi','bo']
+
+      for bd in self.bonds:
+          rr    = self.log_/self.p['bo1_'+bd]
+          rc_bo = self.p['rosi_'+bd]*torch.pow(rr,1.0/self.p['bo2_'+bd])
+          if self.fixrcbo:
+             rcut_si = torch.square(rc_bo-self.rcut[bd])
+          else:
+             rcut_si = torch.relu(rc_bo-self.rcut[bd])
+
+          rc_bopi = self.p['ropi_'+bd]*torch.pow(self.log_/self.p['bo3_'+bd],1.0/self.p['bo4_'+bd])
+          rcut_pi = torch.relu(rc_bopi-self.rcut[bd])
+
+          rc_bopp = self.p['ropp_'+bd]*torch.pow(self.log_/self.p['bo5_'+bd],1.0/self.p['bo6_'+bd])
+          rcut_pp = torch.relu(rc_bopp-self.rcut[bd])
+
+          self.penalty_rcut[bd] = rcut_si + rcut_pi + rcut_pp
+          penalty = penalty + self.penalty_rcut[bd]*self.lambda_bd
+
+          if self.lambda_reg>0.000001:              # L2 of the energy network
+             for k_ in w_n:
+                 penalty_w = penalty_w + torch.sum(torch.square(self.m['fe'+k_+'_'+bd]))
+             for k_ in b_n:
+                 penalty_b = penalty_b + torch.sum(torch.square(self.m['fe'+k_+'_'+bd]))
+             for l in range(self.be_layer[1]):
+                 penalty_w = penalty_w + torch.sum(torch.square(self.m['few_'+bd][l]))
+                 penalty_b = penalty_b + torch.sum(torch.square(self.m['feb_'+bd][l]))
+
+      if self.lambda_reg>0.000001:                 # L2 of the message network
+         for t in range(self.messages):
+             for sp in self.spec:
                  for k_ in w_n:
-                     key     = k + k_ + '_' + sp
-                     self.penalty_w = self.penalty_w  + torch.sum(torch.square(self.m[key]))
+                     penalty_w = penalty_w + torch.sum(torch.square(self.m['fm'+k_+'_'+sp]))
                  for k_ in b_n:
-                     key     = k + k_ + '_' + sp
-                     self.penalty_b = self.penalty_b + torch.sum(torch.square(self.m[key]))
-                 for l in range(layer[k]):                                               
-                     self.penalty_w = self.penalty_w + torch.sum(torch.square(self.m[k+'w_'+sp][l]))
-                     self.penalty_b = self.penalty_b + torch.sum(torch.square(self.m[k+'b_'+sp][l]))
-         penalty = penalty + self.lambda_reg*self.penalty_w
-         penalty = penalty + self.lambda_reg*self.penalty_b
+                     penalty_b = penalty_b + torch.sum(torch.square(self.m['fm'+k_+'_'+sp]))
+                 for l in range(self.mf_layer[1]):
+                     penalty_w = penalty_w + torch.sum(torch.square(self.m['fmw_'+sp][l]))
+                     penalty_b = penalty_b + torch.sum(torch.square(self.m['fmb_'+sp][l]))
+         self.penalty_w = penalty_w
+         self.penalty_b = penalty_b
+         penalty = penalty + self.lambda_reg*penalty_w
+         penalty = penalty + self.lambda_reg*penalty_b
       return penalty
 
   def read_ffield(self,libfile):
@@ -1680,6 +1696,9 @@ class ReaxFF_nn(nn.Module):
       self.r,self.vr,self.rbd      = {},{},{}
       self.frc,self.rc_bo          = {},{}
       self.cell_shifts             = None   # lazy cache for 27 cell-shift vectors (per structure)
+      self._m_device               = self.device['diff']  # device the NN params were created on
+      self._param_penalty_applied  = False   # parameter-only penalty pending for this epoch
+      self._param_penalty_value    = 0.0     # detached value, for per-batch logging
       self.E                       = {}
       self.force                   = {}
       self.esi,self.ebd,self.ebond = {},{},{}
