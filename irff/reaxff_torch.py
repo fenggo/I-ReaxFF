@@ -20,6 +20,12 @@ try:
 except ImportError:
    from .neighbors import get_neighbors,get_pangle,get_ptorsion,get_phb
 
+# Number of periodic cell shifts evaluated at once in get_vdw_energy.
+# 27 reproduces the original all-at-once [27,batch,n,n,3] computation;
+# smaller groups keep the same math but bound the peak GPU memory, since every
+# intermediate would otherwise be retained by autograd for the force backward.
+SHIFT_CHUNK = 9
+
 def rtaper(r,rmin=0.001,rmax=0.002):
     ''' taper function for bond-order '''
     # 0-dim scalars keep r's dtype/device without allocating full-size constant tensors
@@ -913,34 +919,44 @@ class ReaxFF_nn(nn.Module):
       gammaw        = torch.sqrt(torch.unsqueeze(self.P[st]['gammaw'],1)*torch.unsqueeze(self.P[st]['gammaw'],2))
       inv_gammaw_vdw1= torch.pow(torch.div(1.0,gammaw), self.p['vdw1'])
 
-      # OPTIMIZATION 1: vectorize the 27 cell-shift VDW/Coulomb loops into one
-      # batched tensor computation (27 kernel launches -> 1), ~10-20x faster.
+      # OPTIMIZATION 1 vectorized all 27 cell shifts into one batched tensor,
+      # but that materialises [27,batch,n,n,3] intermediates (~3 GiB for a
+      # 228-atom cell) and autograd keeps them for the force backward. Process
+      # the shifts in SHIFT_CHUNK-sized groups and accumulate instead: same
+      # math, bounded peak memory.
       shifts = self.get_cell_shifts(st)                        # [27,batch,1,1,3]
-      vr_all = self.vr[st].unsqueeze(0) + shifts               # [27,batch,natom,natom,3]
-      r      = torch.sqrt(torch.sum(torch.square(vr_all),4)+0.00000001)  # [27,batch,n,n]
-      r3     = torch.pow(r+0.00000001,3.0)
-
-      fv_    = torch.where(torch.logical_and(r>0.0000001,r<=self.vdwcut),1.0,0.0)
-      triu0  = torch.triu(fv_,diagonal=0)
-      triu1  = torch.triu(fv_,diagonal=1)
       mask13 = torch.arange(27, device=self.device[st]).lt(13).view(27,1,1,1)
-      fv     = torch.where(mask13, triu0, triu1)
+      Evdw, Ecoul = None, None
+      for s0 in range(0,27,SHIFT_CHUNK):
+          sh     = shifts[s0:s0+SHIFT_CHUNK]
+          m13    = mask13[s0:s0+SHIFT_CHUNK]
+          vr_all = self.vr[st].unsqueeze(0) + sh               # [chunk,batch,n,n,3]
+          r      = torch.sqrt(torch.sum(torch.square(vr_all),4)+0.00000001)
+          r3     = torch.pow(r+0.00000001,3.0)
 
-      # f13: shielded VDW distance (all 27 shifts at once)
-      rr   = torch.pow(r,self.p['vdw1']) + inv_gammaw_vdw1.unsqueeze(0)
-      f_13 = torch.pow(rr, torch.div(1.0,self.p['vdw1']))
-      tp   = self.get_tap(r)
+          fv_    = torch.where(torch.logical_and(r>0.0000001,r<=self.vdwcut),1.0,0.0)
+          triu0  = torch.triu(fv_,diagonal=0)
+          triu1  = torch.triu(fv_,diagonal=1)
+          fv     = torch.where(m13, triu0, triu1)
 
-      expvdw1 = torch.exp(0.5*self.P[st]['alfa'].unsqueeze(0)*(1.0 - torch.div(f_13, 2.0*self.P[st]['rvdw'].unsqueeze(0))))
-      expvdw2 = torch.square(expvdw1)
-      Evdw_all = fv*tp*self.P[st]['Devdw'].unsqueeze(0)*(expvdw2-2.0*expvdw1)   # [27,batch,n,n]
-      rth       = torch.pow(r3+gm3.unsqueeze(0),1.0/3.0)
-      Ecoul_all = torch.div(fv*tp*self.q[st].unsqueeze(0), rth)
+          rr   = torch.pow(r,self.p['vdw1']) + inv_gammaw_vdw1.unsqueeze(0)
+          f_13 = torch.pow(rr, torch.div(1.0,self.p['vdw1']))
+          tp   = self.get_tap(r)
 
-      self.Evdw[st]  = torch.sum(Evdw_all,  dim=0)
-      self.Ecoul[st] = torch.sum(Ecoul_all, dim=0)
-      self.evdw[st]  = torch.sum(self.Evdw[st],  dim=[1,2])
-      self.ecoul[st] = torch.sum(self.Ecoul[st], dim=[1,2])
+          expvdw1 = torch.exp(0.5*self.P[st]['alfa'].unsqueeze(0)*(1.0 - torch.div(f_13, 2.0*self.P[st]['rvdw'].unsqueeze(0))))
+          expvdw2 = torch.square(expvdw1)
+          evdw  = fv*tp*self.P[st]['Devdw'].unsqueeze(0)*(expvdw2-2.0*expvdw1)
+          rth   = torch.pow(r3+gm3.unsqueeze(0),1.0/3.0)
+          ecoul = torch.div(fv*tp*self.q[st].unsqueeze(0), rth)
+
+          e0, e1 = torch.sum(evdw,dim=0), torch.sum(ecoul,dim=0)
+          Evdw  = e0 if Evdw  is None else Evdw  + e0
+          Ecoul = e1 if Ecoul is None else Ecoul + e1
+
+      self.Evdw[st]  = Evdw
+      self.Ecoul[st] = Ecoul
+      self.evdw[st]  = torch.sum(Evdw,  dim=[1,2])
+      self.ecoul[st] = torch.sum(Ecoul, dim=[1,2])
   def get_hb_energy(self,st):
       ''' compute hydrogen-bond energy.
 
@@ -954,6 +970,9 @@ class ReaxFF_nn(nn.Module):
 
       # 27 shift vectors as [27,batch,1,1,3]; hb coords [batch,n_hb,1,3]
       # so vrjk = vrjk0[1,batch,n_hb,1,3] + shifts[27,batch,1,1,3] -> [27,batch,n_hb,1,3]
+      # NB: kept as one batch (unlike get_vdw_energy) -- these tensors are much
+      # smaller and are built after the VDW temporaries have been released, so
+      # chunking them does not lower the global peak and costs extra launches.
       shifts_all = self.get_cell_shifts(st)          # [27,batch,1,1,3]
 
       for hb in self.hbs:
