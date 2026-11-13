@@ -21,22 +21,12 @@ try:
 except ImportError:
    from .neighbors import get_neighbors,get_pangle,get_ptorsion,get_phb
 
-# Number of periodic cell shifts evaluated at once in get_vdw_energy.
-# 27 reproduces the original all-at-once [27,batch,n,n,3] computation;
-# smaller groups keep the same math but bound the peak GPU memory, since every
-# intermediate would otherwise be retained by autograd for the force backward.
-SHIFT_CHUNK = 9
-
-# Sparse long-range prototype: evaluate VDW/Coulomb only on the (frame,i,j,
-# shift) triplets that can be inside the cutoff, instead of all 27*n*n pairs.
-# Set False to fall back to the dense chunked path (SHIFT_CHUNK above).
-SPARSE_VDW = True
-# Same idea for hydrogen bonds: rtaper(rik, hbshort, hblong) is exactly zero
-# for rik > hblong, so only those triplets need to be evaluated.
-SPARSE_HB = True
-# Slack (Angstrom) added to vdwcut when building the triplet table. Only needs
-# to cover float64 round-off between the numpy table build and the torch
-# forward; the exact r<=vdwcut mask is still applied at runtime.
+# VDW/Coulomb and H-bond terms are evaluated only on the (frame,i,j,shift)
+# triplets that can be inside the cutoff, instead of all 27*n*n pairs. The
+# tables are built once at init (training coordinates are fixed).
+# Slack (Angstrom) added to the cutoffs when building the triplet tables; it
+# only needs to cover float64 round-off between the numpy table build and the
+# torch forward, since exact r<=vdwcut / rtaper() masks are applied at runtime.
 VDW_TABLE_MARGIN = 0.05
 
 def rtaper(r,rmin=0.001,rmax=0.002):
@@ -886,28 +876,6 @@ class ReaxFF_nn(nn.Module):
             torch.div(20.0,self.vdwcut**7.0)*torch.pow(r,7.0)
       return tpc
 
-  def get_cell_shifts(self,st):
-      ''' Build the 27 cell-shift vectors ONCE and cache them (static per structure).
-
-      OPTIMIZATION 3 (safe caching): the cell vectors never change during a run,
-      so computing them a single time instead of on every forward() call removes
-      per-step cost. Returns a [27, batch, 1, 1, 3] tensor of shift vectors.
-      '''
-      if self.cell_shifts is None:
-          self.cell_shifts = {}
-      if self.cell_shifts.get(st) is None:
-          cell0,cell1,cell2 = torch.unbind(self.cell[st],axis=2)
-          cell0 = torch.unsqueeze(cell0,1)
-          cell1 = torch.unsqueeze(cell1,1)
-          cell2 = torch.unsqueeze(cell2,1)
-          self.cell0[st] = cell0
-          self.cell1[st] = cell1
-          self.cell2[st] = cell2
-          self.cell_shifts[st] = torch.stack(
-              [cell0*i + cell1*j + cell2*k
-               for i in (-1,0,1) for j in (-1,0,1) for k in (-1,0,1)], dim=0)  # [27,batch,1,1,3]
-      return self.cell_shifts[st]
-
   def build_vdw_triplets(self):
       ''' Precompute the (frame,i,j,shift) triplets that can contribute to VDW.
 
@@ -918,8 +886,8 @@ class ReaxFF_nn(nn.Module):
       this numpy build and the torch forward dropping a pair; the exact
       r <= vdwcut mask is still applied at runtime.
 
-      The shift order matches get_cell_shifts (itertools.product of -1,0,1),
-      and the i<=j / i<j split reproduces triu(diagonal=0/1) in the dense path.
+      Shifts follow itertools.product((-1,0,1), repeat=3); the i<=j / i<j
+      split reproduces the original triu(diagonal=0/1) pair de-duplication.
       '''
       margin = VDW_TABLE_MARGIN
       for st in self.strcs:
@@ -998,10 +966,8 @@ class ReaxFF_nn(nn.Module):
               }
 
   def get_vdw_energy(self,st):
-      # Evdw/Ecoul overwritten below, no need to pre-allocate
-      
-
-      # (structure-dependent only) accumulate per-atom/per-pair parameter maps
+      # Per-atom / per-pair parameter maps, rebuilt each forward because they
+      # depend on the trainable parameters.
       for key in ['gamma','gammaw']:
           self.P[st][key] = 0.0
           for sp in self.spec:
@@ -1015,165 +981,75 @@ class ReaxFF_nn(nn.Module):
 
       gamma = torch.sqrt(torch.unsqueeze(self.P[st]['gamma'],1)*torch.unsqueeze(self.P[st]['gamma'],2))
       gm3   = torch.pow(torch.div(1.0,gamma),3.0)
-      # OPT: hoist the gammaw shielding out of the shift loop (was recomputed 27x
-      # inside f13). Replicating the exact f13 formula for bit-for-bit equivalence:
-      #   gammaw = sqrt(P*gammaw x P*gammaw);  rr = r^vdw1 + (1/gammaw)^vdw1
+      # Shielding factor for f13: rr = r^vdw1 + (1/gammaw)^vdw1, gathered per triplet
       gammaw        = torch.sqrt(torch.unsqueeze(self.P[st]['gammaw'],1)*torch.unsqueeze(self.P[st]['gammaw'],2))
       inv_gammaw_vdw1= torch.pow(torch.div(1.0,gammaw), self.p['vdw1'])
 
-      if SPARSE_VDW and st in self.vdw_trip:
-          tr = self.vdw_trip[st]
-          b, i, j, sh = tr['b'], tr['i'], tr['j'], tr['s']
-          n = self.natom[st]
-          vr_p = self.vr[st][b,i,j] + sh                  # [ntrip,3]
-          r    = torch.sqrt(torch.sum(torch.square(vr_p),1) + 0.00000001)
-          r3   = torch.pow(r+0.00000001,3.0)
-          fv   = torch.where(torch.logical_and(r>0.0000001,r<=self.vdwcut),1.0,0.0)
-          tp   = self.get_tap(r)
+      tr = self.vdw_trip[st]
+      b, i, j, sh = tr['b'], tr['i'], tr['j'], tr['s']
+      n = self.natom[st]
+      vr_p = self.vr[st][b,i,j] + sh                  # [ntrip,3]
+      r    = torch.sqrt(torch.sum(torch.square(vr_p),1) + 0.00000001)
+      r3   = torch.pow(r+0.00000001,3.0)
+      fv   = torch.where(torch.logical_and(r>0.0000001,r<=self.vdwcut),1.0,0.0)
+      tp   = self.get_tap(r)
 
-          rr   = torch.pow(r,self.p['vdw1']) + inv_gammaw_vdw1[0,i,j]
-          f_13 = torch.pow(rr, torch.div(1.0,self.p['vdw1']))
-          expvdw1 = torch.exp(0.5*self.P[st]['alfa'][0,i,j]*(1.0 - torch.div(f_13, 2.0*self.P[st]['rvdw'][0,i,j])))
-          expvdw2 = torch.square(expvdw1)
-          evdw_p  = fv*tp*self.P[st]['Devdw'][0,i,j]*(expvdw2-2.0*expvdw1)
-          rth     = torch.pow(r3+gm3[0,i,j],1.0/3.0)
-          ecoul_p = torch.div(fv*tp*self.q[st][b,i,j], rth)
+      rr   = torch.pow(r,self.p['vdw1']) + inv_gammaw_vdw1[0,i,j]
+      f_13 = torch.pow(rr, torch.div(1.0,self.p['vdw1']))
+      expvdw1 = torch.exp(0.5*self.P[st]['alfa'][0,i,j]*(1.0 - torch.div(f_13, 2.0*self.P[st]['rvdw'][0,i,j])))
+      expvdw2 = torch.square(expvdw1)
+      evdw_p  = fv*tp*self.P[st]['Devdw'][0,i,j]*(expvdw2-2.0*expvdw1)
+      rth     = torch.pow(r3+gm3[0,i,j],1.0/3.0)
+      ecoul_p = torch.div(fv*tp*self.q[st][b,i,j], rth)
 
-          flat = (b*n + i)*n + j
-          size = self.batch[st]*n*n
-          zeros = torch.zeros(size, device=self.device[st], dtype=evdw_p.dtype)
-          self.Evdw[st]  = zeros.index_add(0, flat, evdw_p).view(self.batch[st],n,n)
-          self.Ecoul[st] = zeros.index_add(0, flat, ecoul_p).view(self.batch[st],n,n)
-          self.evdw[st]  = torch.sum(self.Evdw[st],  dim=[1,2])
-          self.ecoul[st] = torch.sum(self.Ecoul[st], dim=[1,2])
-          return
+      flat = (b*n + i)*n + j
+      size = self.batch[st]*n*n
+      zeros = torch.zeros(size, device=self.device[st], dtype=evdw_p.dtype)
+      self.Evdw[st]  = zeros.index_add(0, flat, evdw_p).view(self.batch[st],n,n)
+      self.Ecoul[st] = zeros.index_add(0, flat, ecoul_p).view(self.batch[st],n,n)
+      self.evdw[st]  = torch.sum(self.Evdw[st],  dim=[1,2])
+      self.ecoul[st] = torch.sum(self.Ecoul[st], dim=[1,2])
 
-      # OPTIMIZATION 1 vectorized all 27 cell shifts into one batched tensor,
-      # but that materialises [27,batch,n,n,3] intermediates (~3 GiB for a
-      # 228-atom cell) and autograd keeps them for the force backward. Process
-      # the shifts in SHIFT_CHUNK-sized groups and accumulate instead: same
-      # math, bounded peak memory.
-      shifts = self.get_cell_shifts(st)                        # [27,batch,1,1,3]
-      mask13 = torch.arange(27, device=self.device[st]).lt(13).view(27,1,1,1)
-      Evdw, Ecoul = None, None
-      for s0 in range(0,27,SHIFT_CHUNK):
-          sh     = shifts[s0:s0+SHIFT_CHUNK]
-          m13    = mask13[s0:s0+SHIFT_CHUNK]
-          vr_all = self.vr[st].unsqueeze(0) + sh               # [chunk,batch,n,n,3]
-          r      = torch.sqrt(torch.sum(torch.square(vr_all),4)+0.00000001)
-          r3     = torch.pow(r+0.00000001,3.0)
-
-          fv_    = torch.where(torch.logical_and(r>0.0000001,r<=self.vdwcut),1.0,0.0)
-          triu0  = torch.triu(fv_,diagonal=0)
-          triu1  = torch.triu(fv_,diagonal=1)
-          fv     = torch.where(m13, triu0, triu1)
-
-          rr   = torch.pow(r,self.p['vdw1']) + inv_gammaw_vdw1.unsqueeze(0)
-          f_13 = torch.pow(rr, torch.div(1.0,self.p['vdw1']))
-          tp   = self.get_tap(r)
-
-          expvdw1 = torch.exp(0.5*self.P[st]['alfa'].unsqueeze(0)*(1.0 - torch.div(f_13, 2.0*self.P[st]['rvdw'].unsqueeze(0))))
-          expvdw2 = torch.square(expvdw1)
-          evdw  = fv*tp*self.P[st]['Devdw'].unsqueeze(0)*(expvdw2-2.0*expvdw1)
-          rth   = torch.pow(r3+gm3.unsqueeze(0),1.0/3.0)
-          ecoul = torch.div(fv*tp*self.q[st].unsqueeze(0), rth)
-
-          e0, e1 = torch.sum(evdw,dim=0), torch.sum(ecoul,dim=0)
-          Evdw  = e0 if Evdw  is None else Evdw  + e0
-          Ecoul = e1 if Ecoul is None else Ecoul + e1
-
-      self.Evdw[st]  = Evdw
-      self.Ecoul[st] = Ecoul
-      self.evdw[st]  = torch.sum(Evdw,  dim=[1,2])
-      self.ecoul[st] = torch.sum(Ecoul, dim=[1,2])
   def get_hb_energy(self,st):
-      ''' compute hydrogen-bond energy.
+      ''' Compute hydrogen-bond energy on the precomputed sparse triplets.
 
-      OPTIMIZATION 2: the inner 27 cell-shift loop was vectorized into a single
-      batched tensor computation, replacing 27 (or 27*n_hb) separate kernel
-      launches -> roughly 27x faster with no change in the math.
+      rtaper(rik, hbshort, hblong) is exactly zero for rik > hblong, so only
+      those (frame,hb,shift) triplets are stored in self.hb_trip[st].
       '''
       self.ehb[st]  = torch.tensor(0.0,device=self.device[st])
       self.Ehb[st]  = torch.tensor(0.0,device=self.device[st])
       Ehb           = []
 
-      if SPARSE_HB and st in self.hb_trip:
-          for hb in self.hbs:
-              if self.nhb[st][hb]==0:
-                 continue
-              tr = self.hb_trip[st][hb]
-              b, h, bi, bj, bk, sh = tr['b'],tr['h'],tr['bi'],tr['bj'],tr['bk'],tr['s']
-              nh = tr['nh']
-              bo   = self.bo0[st][b,bi,bj]
-              fhb_ = self.fhb[st][b,bi,bj]
-              rij  = self.r[st][b,bi,bj]
-              vrij = self.vr[st][b,bi,bj]
-              vrjk = self.vr[st][b,bj,bk] + sh
-              rjk2 = torch.sum(torch.square(vrjk),1)
-              rjk  = torch.sqrt(rjk2+0.00000001)
-              vrik = vrij + vrjk
-              rik2 = torch.sum(torch.square(vrik),1)
-              rik  = torch.sqrt(rik2+0.00000001)
-              cos_th = (torch.square(rij)+rjk2-rik2)/(2.0*rij*rjk)
-              hbthe  = 0.5-0.5*cos_th
-              frhb   = rtaper(rik,rmin=self.hbshort,rmax=self.hblong)
-              exphb1 = 1.0-torch.exp(-self.p['hb1_'+hb]*bo)
-              hbsum  = torch.div(self.p['rohb_'+hb],rjk)+torch.div(rjk,self.p['rohb_'+hb])-2.0
-              exphb2 = torch.exp(-self.p['hb2_'+hb]*hbsum)
-              sin4   = torch.square(hbthe)
-              e      = fhb_*frhb*self.p['Dehb_'+hb]*exphb1*exphb2*sin4
-              flat   = b*nh + h
-              zeros  = torch.zeros(self.batch[st]*nh, device=self.device[st], dtype=e.dtype)
-              Ehb.append(zeros.index_add(0, flat, e).view(self.batch[st],nh))
-          if Ehb:
-             self.Ehb[st] = torch.cat(Ehb,dim=1)
-             self.ehb[st] = torch.sum(self.Ehb[st],1)
-          return
-
-      # 27 shift vectors as [27,batch,1,1,3]; hb coords [batch,n_hb,1,3]
-      # so vrjk = vrjk0[1,batch,n_hb,1,3] + shifts[27,batch,1,1,3] -> [27,batch,n_hb,1,3]
-      # NB: kept as one batch (unlike get_vdw_energy) -- these tensors are much
-      # smaller and are built after the VDW temporaries have been released, so
-      # chunking them does not lower the global peak and costs extra launches.
-      shifts_all = self.get_cell_shifts(st)          # [27,batch,1,1,3]
-
       for hb in self.hbs:
           if self.nhb[st][hb]==0:
              continue
-          bo      = self.bo0[st][:,self.hb_i[st][hb],self.hb_j[st][hb]]   # [batch,n_hb,1]
-          fhb     = self.fhb[st][:,self.hb_i[st][hb],self.hb_j[st][hb]]   # [batch,n_hb,1]
-
-          rij     = self.r[st][:,self.hb_i[st][hb],self.hb_j[st][hb]]     # [batch,n_hb,1]
-          rij2    = torch.square(rij)
-          vrij    = self.vr[st][:,self.hb_i[st][hb],self.hb_j[st][hb]]    # [batch,n_hb,1,3]
-          vrjk0   = self.vr[st][:,self.hb_j[st][hb],self.hb_k[st][hb]]    # [batch,n_hb,1,3]
-
-          # Vectorize the 27 cell shifts: vrjk [27,batch,n_hb,1,3], xyz on axis 4
-          vrjk    = vrjk0.unsqueeze(0) + shifts_all
-          rjk2    = torch.sum(torch.square(vrjk),axis=4)         # [27,batch,n_hb,1]
-          rjk     = torch.sqrt(rjk2+0.00000001)
-
-          vrik    = vrij.unsqueeze(0) + vrjk                      # [27,batch,n_hb,1,3]
-          rik2    = torch.sum(torch.square(vrik),axis=4)          # [27,batch,n_hb,1]
-          rik     = torch.sqrt(rik2+0.00000001)
-
-          rij2b   = rij2.unsqueeze(0)                             # [1,batch,n_hb,1]
-          rij_b   = rij.unsqueeze(0)
-          cos_th  = (rij2b+rjk2-rik2)/(2.0*rij_b*rjk)
-          hbthe   = 0.5-0.5*cos_th
-          frhb    = rtaper(rik,rmin=self.hbshort,rmax=self.hblong)
-
-          exphb1  = 1.0-torch.exp(-self.p['hb1_'+hb]*bo.unsqueeze(0))
-          hbsum   = torch.div(self.p['rohb_'+hb],rjk)+torch.div(rjk,self.p['rohb_'+hb])-2.0
-          exphb2  = torch.exp(-self.p['hb2_'+hb]*hbsum)
-
-          sin4    = torch.square(hbthe)
-          ehb     = torch.sum(fhb.unsqueeze(0)*frhb*self.p['Dehb_'+hb]*exphb1*exphb2*sin4, dim=0)  # [batch,n_hb,1]
-          Ehb.append(ehb)
-
+          tr = self.hb_trip[st][hb]
+          b, h, bi, bj, bk, sh = tr['b'],tr['h'],tr['bi'],tr['bj'],tr['bk'],tr['s']
+          nh = tr['nh']
+          bo   = self.bo0[st][b,bi,bj]
+          fhb_ = self.fhb[st][b,bi,bj]
+          rij  = self.r[st][b,bi,bj]
+          vrij = self.vr[st][b,bi,bj]
+          vrjk = self.vr[st][b,bj,bk] + sh
+          rjk2 = torch.sum(torch.square(vrjk),1)
+          rjk  = torch.sqrt(rjk2+0.00000001)
+          vrik = vrij + vrjk
+          rik2 = torch.sum(torch.square(vrik),1)
+          rik  = torch.sqrt(rik2+0.00000001)
+          cos_th = (torch.square(rij)+rjk2-rik2)/(2.0*rij*rjk)
+          hbthe  = 0.5-0.5*cos_th
+          frhb   = rtaper(rik,rmin=self.hbshort,rmax=self.hblong)
+          exphb1 = 1.0-torch.exp(-self.p['hb1_'+hb]*bo)
+          hbsum  = torch.div(self.p['rohb_'+hb],rjk)+torch.div(rjk,self.p['rohb_'+hb])-2.0
+          exphb2 = torch.exp(-self.p['hb2_'+hb]*hbsum)
+          sin4   = torch.square(hbthe)
+          e      = fhb_*frhb*self.p['Dehb_'+hb]*exphb1*exphb2*sin4
+          flat   = b*nh + h
+          zeros  = torch.zeros(self.batch[st]*nh, device=self.device[st], dtype=e.dtype)
+          Ehb.append(zeros.index_add(0, flat, e).view(self.batch[st],nh))
       if Ehb:
-         self.Ehb[st] = torch.squeeze(torch.cat(Ehb,dim=1),2)   # [batch,total_nhb]
-         self.ehb[st] = torch.sum(self.Ehb[st],1)               # [batch]
+         self.Ehb[st] = torch.cat(Ehb,dim=1)
+         self.ehb[st] = torch.sum(self.Ehb[st],1)
   def get_rcbo(self):
       self.rc_bo = {}
       for bd in self.bonds:
@@ -1474,9 +1350,6 @@ class ReaxFF_nn(nn.Module):
       self.x     = {}
       self.rcell = {}
       self.cell  = {}
-      self.cell0 = {}
-      self.cell1 = {}
-      self.cell2 = {}
       self.eye   = {}
       self.P     = {}
       self.pmask = {}
@@ -1876,7 +1749,6 @@ class ReaxFF_nn(nn.Module):
   def set_memory(self):
       self.r,self.vr,self.rbd      = {},{},{}
       self.frc,self.rc_bo          = {},{}
-      self.cell_shifts             = None   # lazy cache for 27 cell-shift vectors (per structure)
       self._m_device               = self.device['diff']  # device the NN params were created on
       self._param_penalty_applied  = False   # parameter-only penalty pending for this epoch
       self._param_penalty_value    = 0.0     # detached value, for per-batch logging
@@ -1918,10 +1790,8 @@ class ReaxFF_nn(nn.Module):
 
       self.vdw_trip = {}
       self.hb_trip  = {}
-      if SPARSE_VDW:
-         self.build_vdw_triplets()
-      if SPARSE_HB:
-         self.build_hb_triplets()
+      self.build_vdw_triplets()
+      self.build_hb_triplets()
 
   def run(self,step=1000):
       optimizer = torch.optim.Adam(self.parameters(), lr=0.0001 )
