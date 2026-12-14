@@ -79,13 +79,20 @@ def prep_data(label=None,direcs=None,split_batch=100,frame=50,max_batch=50,
                energy = atoms.get_potential_energy()
                try:
                   forces = atoms.get_forces()
-                  atoms.calc = SinglePointCalculator(atoms,energy=energy,
-                                                  forces=forces)
                except:
                   if must_have_force:
                      continue
-                  else:
-                     atoms.calc = SinglePointCalculator(atoms,energy=energy)
+                  forces = None
+               try:
+                  stress = atoms.get_stress()   # 6-component Voigt, eV/Ang**3
+               except:
+                  stress = None
+               results = {'energy':energy}
+               if forces is not None:
+                  results['forces'] = forces
+               if stress is not None:
+                  results['stress'] = stress
+               atoms.calc = SinglePointCalculator(atoms,**results)
                traj.write(atoms=atoms)
            traj.close()
            trajs[tn] = tn_
