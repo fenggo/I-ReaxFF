@@ -132,6 +132,7 @@ class IRFF(Calculator):
         self.safety = 1.0e-9
         self._engine = None
         self._engine_symbols = None
+        self._param_cache = {}
         if atoms is not None:
             self._setup_engine(atoms)
 
@@ -165,6 +166,7 @@ class IRFF(Calculator):
         engine.vdwnn = bool(getattr(engine, 'vdwnn', False))
         self._engine = engine
         self._engine_symbols = tuple(atoms.get_chemical_symbols())
+        self._param_cache = {}
 
     def _prepare(self, atoms):
         """Static geometry-independent quantities (distances, neighbours, q)."""
@@ -190,17 +192,28 @@ class IRFF(Calculator):
                         rcutoff=10.0, itmax=100, tol=1.0e-8)
         qij = np.outer(q, q) * 14.39975840
 
-        # angle / torsion / hydrogen-bond parameter arrays
+        # angle / torsion / hydrogen-bond parameter arrays.  These depend only
+        # on the neighbour lists (via string-valued parameter lookups), so
+        # cache them per list: a relaxation/MD step usually reuses the same
+        # topology, and get_ptorsion otherwise costs ~10 ms of string work.
         P = engine.P
-        if len(angs):
-            P.update(get_pangle(p, engine.atom_name, len(engine.p_ang),
-                                engine.p_ang, len(angs), angs.tolist()))
-        if len(tors):
-            P.update(get_ptorsion(p, engine.atom_name, len(engine.p_tor),
-                                  engine.p_tor, len(tors), tors.tolist()))
-        if len(hbs):
-            P.update(get_phb(p, engine.atom_name, len(engine.p_hb),
-                             engine.p_hb, len(hbs), hbs.tolist()))
+        key = (angs.tobytes(), tors.tobytes(), hbs.tobytes())
+        cached = self._param_cache.get(key)
+        if cached is None:
+            cached = {}
+            if len(angs):
+                cached.update(get_pangle(p, engine.atom_name, len(engine.p_ang),
+                                         engine.p_ang, len(angs), angs.tolist()))
+            if len(tors):
+                cached.update(get_ptorsion(p, engine.atom_name, len(engine.p_tor),
+                                           engine.p_tor, len(tors), tors.tolist()))
+            if len(hbs):
+                cached.update(get_phb(p, engine.atom_name, len(engine.p_hb),
+                                      engine.p_hb, len(hbs), hbs.tolist()))
+            if len(self._param_cache) >= 8:
+                self._param_cache.pop(next(iter(self._param_cache)))
+            self._param_cache[key] = cached
+        P.update(cached)
 
         return dict(cell=cell, rcell=rcell, positions=positions,
                     vr=vr, r=r, angs=angs, tors=tors, hbs=hbs,
@@ -510,37 +523,44 @@ class IRFF(Calculator):
                                 rij=rij, rjk=rjk, rjl=rjl, ril=ril, rik=rik)
 
         # -- van der Waals and Coulomb --------------------------------------
-        Evdw = Ecoul = 0.0
+        # All 27 periodic images are handled in ONE vectorised batch of shape
+        # (27, n, n) instead of a Python loop with ~400 tape entries.  GULP
+        # walks a spatial-decomposition neighbour list instead; for the dense
+        # NxN representation the batched form is both simpler and faster.
         qij = prep['qij']
         d1 = np.triu(np.ones((n, n)), 0)
         d2 = np.triu(np.ones((n, n)), 1)
+        fv_mask = np.empty((27, n, n), dtype=np.float64)
+        fv_mask[:13] = d1
+        fv_mask[13:] = d2
+        # Integer image coefficients @ cell, kept differentiable so the
+        # periodic-image shifts still contribute to the analytic stress.
+        img = np.array([(i, j, k) for i in range(-1, 2)
+                        for j in range(-1, 2) for k in range(-1, 2)],
+                       dtype=np.float64)
+        shifts = A.expand(A.expand(A.matmul(img, cell), 1), 2)
         gm3 = A.power(1.0 / P['gamma'], 3.0)
-        for nc, (i, j, k) in enumerate((a, b, c)
-                                       for a in range(-1, 2)
-                                       for b in range(-1, 2)
-                                       for c in range(-1, 2)):
-            shift = cell[0] * i + cell[1] * j + cell[2] * k
-            vr_ = vr + shift
-            rr_ = A.sqrt(A.sum(vr_ * vr_, axis=2) + self.safety)
-            fv_ = A.where(np.logical_and(rr_.value > 0.0000001,
-                                         rr_.value <= self.vdwcut), 1.0, 0.0)
-            fv = fv_ * (d1 if nc < 13 else d2)
-            # GULP/irff_np evaluate the vdW tapering at the *shifted* distance
-            rr = A.power(rr_, P['vdw1']) + A.power(1.0 / P['gammaw'], P['vdw1'])
-            f_13 = A.power(rr, 1.0 / P['vdw1'])
-            tpc = (1.0 - 35.0 / self.vdwcut ** 4 * rr_ ** 4 +
-                   84.0 / self.vdwcut ** 5 * rr_ ** 5 -
-                   70.0 / self.vdwcut ** 6 * rr_ ** 6 +
-                   20.0 / self.vdwcut ** 7 * rr_ ** 7)
-            if getattr(self._engine, 'vdwnn', False) and self._engine.VdwFunction == 1:
-                tpv = self._f_nn('fv', [rr_], self._engine.vdw_layer[1])
-            else:
-                tpv = tpc
-            expvdw1 = A.exp(0.5 * P['alfa'] * (1.0 - f_13 / (2.0 * P['rvdw'])))
-            expvdw2 = expvdw1 * expvdw1
-            Evdw = Evdw + A.sum(fv * tpv * P['Devdw'] * (expvdw2 - 2.0 * expvdw1))
-            rth = A.power(rr_ ** 3 + gm3, 1.0 / 3.0)
-            Ecoul = Ecoul + A.sum(fv * tpc * qij / rth)
+
+        vr_ = A.expand(vr, 0) + shifts
+        rr_ = A.sqrt(A.sum(vr_ * vr_, axis=3) + self.safety)
+        fv = A.where(np.logical_and(rr_.value > 0.0000001,
+                                    rr_.value <= self.vdwcut), 1.0, 0.0) * fv_mask
+        # GULP/irff_np evaluate the vdW tapering at the *shifted* distance
+        rr = A.power(rr_, P['vdw1']) + A.power(1.0 / P['gammaw'], P['vdw1'])
+        f_13 = A.power(rr, 1.0 / P['vdw1'])
+        tpc = (1.0 - 35.0 / self.vdwcut ** 4 * rr_ ** 4 +
+               84.0 / self.vdwcut ** 5 * rr_ ** 5 -
+               70.0 / self.vdwcut ** 6 * rr_ ** 6 +
+               20.0 / self.vdwcut ** 7 * rr_ ** 7)
+        if getattr(self._engine, 'vdwnn', False) and self._engine.VdwFunction == 1:
+            tpv = self._f_nn('fv', [rr_], self._engine.vdw_layer[1])
+        else:
+            tpv = tpc
+        expvdw1 = A.exp(0.5 * P['alfa'] * (1.0 - f_13 / (2.0 * P['rvdw'])))
+        expvdw2 = expvdw1 * expvdw1
+        Evdw = A.sum(fv * tpv * P['Devdw'] * (expvdw2 - 2.0 * expvdw1))
+        rth = A.power(rr_ ** 3 + gm3, 1.0 / 3.0)
+        Ecoul = A.sum(fv * tpc * qij / rth)
 
         # -- hydrogen bond ---------------------------------------------------
         hbs = prep['hbs']

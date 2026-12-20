@@ -9,6 +9,7 @@ All arrays are float64 (GULP uses double precision).
 
 import numpy as np
 cimport numpy as cnp
+from libc.math cimport sqrt as c_sqrt, cbrt, ceil as c_ceil
 
 DEF ANGSTOEV = 14.39975840
 
@@ -156,36 +157,40 @@ def qeq_charges(double[::1] chi, double[::1] gamma, double[::1] mu,
     cdef double dx, dy, dz, sx, sy, sz, bx, by, bz
     cdef double bk, bk_old, ak, akd, tmp, ak2
     cdef int i, j, a, b, c, ia, ib, ic, na, nb, nc, it
+    cdef double[:, ::1] gamij_arr = np.sqrt(np.outer(gamma, gamma))
+    cdef double[:, ::1] g2_arr = 1.0 / np.asarray(gamij_arr) ** 3
+    cdef double[:, ::1] Dv = D
+    cdef bint home
 
     for i in range(n):
         z[i] = -chi[i]
 
-    gamij_arr = np.sqrt(np.outer(gamma, gamma))
-    g2_arr = 1.0 / gamij_arr ** 3
+    na = <int>c_ceil(rcutoff / cell[0, 0])
+    nb = <int>c_ceil(rcutoff / cell[1, 1])
+    nc = <int>c_ceil(rcutoff / cell[2, 2])
 
-    na = <int>np.ceil(rcutoff / cell[0, 0])
-    nb = <int>np.ceil(rcutoff / cell[1, 1])
-    nc = <int>np.ceil(rcutoff / cell[2, 2])
-
+    # Pure-C build of the Coulomb matrix.  GULP does this with a neighbour
+    # (spatial-decomposition) loop; here all pairs are cheap enough that the
+    # dense NxN form avoids building an extra sparse structure.
     for ia in range(-na, na + 1):
         for ib in range(-nb, nb + 1):
             for ic in range(-nc, nc + 1):
                 bx = cell[0, 0] * ia + cell[1, 0] * ib + cell[2, 0] * ic
                 by = cell[0, 1] * ia + cell[1, 1] * ib + cell[2, 1] * ic
                 bz = cell[0, 2] * ia + cell[1, 2] * ib + cell[2, 2] * ic
+                home = (ia == 0 and ib == 0 and ic == 0)
                 for i in range(n):
                     for j in range(n):
                         dx = positions[j, 0] - positions[i, 0] + bx
                         dy = positions[j, 1] - positions[i, 1] + by
                         dz = positions[j, 2] - positions[i, 2] + bz
-                        rij = np.sqrt(dx * dx + dy * dy + dz * dz)
+                        rij = c_sqrt(dx * dx + dy * dy + dz * dz)
                         tp = _qtap(rij, rcutoff)
-                        gamij = gamij_arr[i, j]
                         g2 = g2_arr[i, j]
-                        tp_gam = tp / ((rij * rij * rij + g2) ** (1.0 / 3.0))
-                        if ia == 0 and ib == 0 and ic == 0 and i == j:
+                        tp_gam = tp / cbrt(rij * rij * rij + g2)
+                        if home and i == j:
                             tp_gam = 0.0
-                        D[i, j] += tp_gam * ANGSTOEV
+                        Dv[i, j] += tp_gam * ANGSTOEV
 
     # diagonal of D and preconditioner (mirrors qeq.py:103-108)
     # D[i, i] is the self-Coulomb term; it is folded into the matrix diagonal
@@ -265,7 +270,7 @@ def qeq_charges(double[::1] chi, double[::1] gamma, double[::1] mu,
         err = 0.0
         for i in range(n + 1):
             err += rvec[i] * rvec[i]
-        err = np.sqrt(err) / bnrm if bnrm > 0 else np.sqrt(err)
+        err = c_sqrt(err) / bnrm if bnrm > 0 else c_sqrt(err)
         if err < tol:
             break
 

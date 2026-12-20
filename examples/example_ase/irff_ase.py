@@ -1,5 +1,8 @@
 """Direct ASE usage of the ReaxFF calculator (MACE-style).
 
+For a gpevo-style structure relaxation (ExpCellFilter + irff_opt knobs) see
+``examples/example_ase/optimize.py``.
+
 Run with the anaconda python that has ase installed, e.g.
     /home/feng/.local/anaconda/bin/python examples/example_ase/irff_ase.py
 """
