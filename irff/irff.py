@@ -1,652 +1,698 @@
-import json as js
-import ctypes
-import random
+"""Direct ASE calculator for ReaxFF / ReaxFF-nn with analytic gradients.
 
-import os
-import shlex
-import shutil
-import warnings
-from re import IGNORECASE
-from re import compile as re_compile
-import subprocess
-from tempfile import mktemp as uns_mktemp
-from threading import Thread
-from typing import Any, Dict
+This module rewrites the former LAMMPS-backed ``irff.py`` (now
+``irff_lammps.py``) as a *direct* ASE Calculator, in the same spirit as MACE:
+
+    atoms.calc = IRFF(libfile='ffield.json')
+    atoms.get_potential_energy()
+    atoms.get_forces()          # analytic, machine precision
+    atoms.get_stress()
+
+The energy expression is a port of :mod:`irff.irff_np` (whose energies agree
+with GULP's ``reaxffmd.F90``).  Gradients are obtained with the lightweight
+reverse-mode automatic不同iator in :mod:`irff._ad`, following GULP's
+convention of holding the QEQ charges fixed while differentiating.  The
+compute-heavy kernels (QEQ, neighbour lists, minimum-image distances) live in
+the Cython extension :mod:`irff._reaxff_core`, with numpy fallbacks.
+"""
+
 import numpy as np
-
-from numpy.linalg import norm
-
-from ase.parallel import paropen
+from ase import Atoms
 from ase.calculators.calculator import Calculator, all_changes
-from ase.calculators.lammps import (CALCULATION_END_MARK, Prism, convert,
-                                    write_lammps_in)
-from ase.data import atomic_masses, chemical_symbols, atomic_numbers
-from ase.io.lammpsdata import write_lammps_data
-from ase.io.lammpsrun import read_lammps_dump
+from ase.optimize import BFGS
 
-# from .qeq import qeq
-from .RadiusCutOff import setRcut
-from .reaxfflib import read_ffield,write_lib,write_ffield
-from .intCheck import init_bonds
+from . import _ad as A
 from .irff_np import IRFF_NP
-# from .md.lammps import writeLammpsIn
-# from .neighbors import get_neighbors,get_pangle,get_ptorsion,get_phb
+try:
+    from .neighbor import get_pangle, get_ptorsion, get_phb
+except ImportError:
+    from .neighbors import get_pangle, get_ptorsion, get_phb
 
-def is_upper_triangular(arr, atol=1e-8):
-    """test for upper triangular matrix based on numpy"""
-    # must be (n x n) matrix
-    assert len(arr.shape) == 2
-    assert arr.shape[0] == arr.shape[1]
-    return np.allclose(np.tril(arr, k=-1), 0., atol=atol) and \
-        np.all(np.diag(arr) >= 0.0)
+try:
+    from ._reaxff_core import pair_vectors, build_neighbors, qeq_charges
+    _HAS_CYTHON = True
+except ImportError:  # pragma: no cover - fallback on pure-python installs
+    _HAS_CYTHON = False
 
-def convert_cell(ase_cell):
+    def pair_vectors(positions, cell, rcell, safety=1.0e-9):
+        vr = positions[None, :, :] - positions[:, None, :]
+        vrf = np.dot(vr, rcell)
+        vrf = np.where(vrf - 0.5 > 0, vrf - 1.0, vrf)
+        vrf = np.where(vrf + 0.5 < 0, vrf + 1.0, vrf)
+        vr = np.dot(vrf, cell)
+        r = np.sqrt(np.sum(vr * vr, axis=2) + safety)
+        return vr, r
+
+    def build_neighbors(symbols, rcuta, r):
+        from .neighbors import get_neighbors
+        natom = len(symbols)
+        angs, tors, hbs = get_neighbors(natom, symbols, rcuta, r)
+        return (np.asarray(angs, dtype=np.int32).reshape(-1, 3),
+                np.asarray(tors, dtype=np.int32).reshape(-1, 4),
+                np.asarray(hbs, dtype=np.int32).reshape(-1, 3))
+
+    def qeq_charges(chi, gamma, mu, positions, cell, rcutoff=10.0,
+                    itmax=100, tol=1.0e-8):
+        from .qeq import qeq
+        n = positions.shape[0]
+        atoms = Atoms(symbols=['X'] * n, positions=positions, cell=cell)
+        p = {}
+        for i in range(n):
+            p['chi_X'] = chi[i]
+            p['gamma_X'] = gamma[i]
+            p['mu_X'] = mu[i]
+        qe = qeq(p=p, atoms=atoms, rcutoff=rcutoff, itmax=itmax, tol=tol)
+        qe.calc(cell, positions)
+        return qe.q[:-1]
+
+
+# ---------------------------------------------------------------------------
+# differentiable helper functions (mirror irff_np.py, in AD operations)
+# ---------------------------------------------------------------------------
+def _taper(r, rmin, rmax):
+    """Smooth cutoff used for bond orders and three-body terms."""
+    r3 = A.where((r.value > rmax), 1.0, 0.0)
+    ok = np.logical_and(r.value <= rmax, r.value > rmin)
+    r2 = A.where(ok, r, 0.0)
+    r20 = A.where(ok, 1.0, 0.0)
+    rterm = 1.0 / ((rmin - rmax) ** 3 + 0.0000001)
+    rm = rmin * r20
+    rd = rm - r2
+    trm1 = rm + 2.0 * r2 - 3.0 * rmax * r20
+    return rterm * rd * rd * trm1 + r3
+
+
+def _rtaper(r, rmin, rmax):
+    """Reverse taper used by the hydrogen-bond term."""
+    r3 = A.where((r.value < rmin), 1.0, 0.0)
+    ok = np.logical_and(r.value <= rmax, r.value > rmin)
+    r2 = A.where(ok, r, 0.0)
+    r20 = A.where(ok, 1.0, 0.0)
+    rterm = 1.0 / (rmax - rmin) ** 3
+    rm = rmax * r20
+    rd = rm - r2
+    trm1 = rm + 2.0 * r2 - 3.0 * rmin * r20
+    return rterm * rd * rd * trm1 + r3
+
+
+class IRFF(Calculator):
+    """ASE calculator for ReaxFF / ReaxFF-nn with analytic forces.
+
+    Parameters
+    ----------
+    atoms : ase.Atoms, optional
+    libfile : str
+        ReaxFF parameter file (``.json`` or GULP ``lib`` format).
+    nn : bool
+        Use the ReaxFF-nn message-passing extension (default ``True``, matching
+        the shipped ``ffield.json``).  Set ``False`` for the plain ReaxFF
+        potential that corresponds exactly to GULP's ``reaxffmd.F90``.
+    vdwcut : float
+        van der Waals / Coulomb cutoff (Angstrom).
+    hbshort, hblong : float
+        Hydrogen-bond distance taper range.
+    CalStress : bool
+        Compute stress (default ``True``).
     """
-    Convert a parallelepiped (forming right hand basis)
-    to lower triangular matrix LAMMPS can accept. This
-    function transposes cell matrix so the bases are column vectors
-    """
-    cell = ase_cell.T
 
-    if not is_upper_triangular(cell):
-        # rotate bases into triangular matrix
-        tri_mat = np.zeros((3, 3))
-        A = cell[:, 0]
-        B = cell[:, 1]
-        C = cell[:, 2]
-        tri_mat[0, 0] = norm(A)
-        Ahat = A / norm(A)
-        AxBhat = np.cross(A, B) / norm(np.cross(A, B))
-        tri_mat[0, 1] = np.dot(B, Ahat)
-        tri_mat[1, 1] = norm(np.cross(Ahat, B))
-        tri_mat[0, 2] = np.dot(C, Ahat)
-        tri_mat[1, 2] = np.dot(C, np.cross(AxBhat, Ahat))
-        tri_mat[2, 2] = norm(np.dot(C, AxBhat))
+    name = 'IRFF'
+    implemented_properties = ['energy', 'forces', 'stress']
 
-        # create and save the transformation for coordinates
-        volume = np.linalg.det(ase_cell)
-        trans = np.array([np.cross(B, C), np.cross(C, A), np.cross(A, B)])
-        trans /= volume
-        coord_transform = np.dot(tri_mat, trans)
+    def __init__(self, atoms=None, libfile='ffield.json', nn=True,
+                 vdwcut=10.0, hbshort=6.75, hblong=7.5, CalStress=True,
+                 label='IRFF', **kwargs):
+        Calculator.__init__(self, atoms=atoms, label=label, **kwargs)
+        self.libfile = libfile
+        self.nn = nn
+        self.vdwcut = vdwcut
+        self.hbshort = hbshort
+        self.hblong = hblong
+        self.CalStress = CalStress
+        self.GPa = 160.21766208
+        self.safety = 1.0e-9
+        self._engine = None
+        self._engine_symbols = None
+        if atoms is not None:
+            self._setup_engine(atoms)
 
-        return tri_mat, coord_transform
-    else:
-        return cell, None
+    # -- static parameter setup ---------------------------------------------
+    def _setup_engine(self, atoms):
+        """Build the static parameter arrays via IRFF_NP (symbols only)."""
+        libfile = self.libfile
+        if libfile.endswith('.lib'):
+            # GULP reaxff_nn.lib -> ffield.json so the same parameters (with
+            # kcal -> eV conversion) are used as in a GULP calculation.
+            from ._gulplib import gulp_lib_to_json
+            import tempfile
+            tmp = tempfile.NamedTemporaryFile(suffix='.json', delete=False)
+            tmp.close()
+            gulp_lib_to_json(libfile, tmp.name)
+            libfile = tmp.name
+        try:
+            engine = IRFF_NP(atoms=atoms, libfile=libfile, nn=self.nn,
+                             vdwcut=self.vdwcut, hbshort=self.hbshort,
+                             hblong=self.hblong)
+        except (ValueError, KeyError):
+            # An incomplete NN block in a GULP lib cannot populate IRFF_NP's
+            # per-pair matrices; fall back to the standard ReaxFF path.
+            if self.nn:
+                engine = IRFF_NP(atoms=atoms, libfile=libfile, nn=False,
+                                 vdwcut=self.vdwcut, hbshort=self.hbshort,
+                                 hblong=self.hblong)
+                self.nn = False
+            else:
+                raise
+        engine.vdwnn = bool(getattr(engine, 'vdwnn', False))
+        self._engine = engine
+        self._engine_symbols = tuple(atoms.get_chemical_symbols())
 
-def rtaper(r,rmin=0.001,rmax=0.002):
-    ''' taper function for bond-order '''
-    r3    = np.where(r<rmin,1.0,0.0) # r > rmax then 1 else 0
+    def _prepare(self, atoms):
+        """Static geometry-independent quantities (distances, neighbours, q)."""
+        engine = self._engine
+        cell = np.asarray(atoms.get_cell(), dtype=np.float64)
+        rcell = np.linalg.inv(cell)
+        positions = np.asarray(atoms.get_positions(), dtype=np.float64)
+        xf = np.mod(np.dot(positions, rcell), 1.0)
+        positions = np.dot(xf, cell)
 
-    ok    = np.logical_and(r<=rmax,r>rmin)      # rmin < r < rmax  = r else 0
-    r2    = np.where(ok,r,0.0)
-    r20   = np.where(ok,1.0,0.0)
+        # Cython minimum-image distances and neighbour lists
+        vr, r = pair_vectors(positions, cell, rcell, self.safety)
+        angs, tors, hbs = build_neighbors(engine.atom_name,
+                                          np.asarray(engine.r_cuta, dtype=np.float64),
+                                          r)
 
-    rterm = np.divide(1.0,np.power(rmax-rmin,3))
-    rm    = rmax*r20
-    rd    = rm - r2
-    trm1  = rm + 2.0*r2 - 3.0*rmin*r20
-    r22   = rterm*rd*rd*trm1
-    return r22+r3
+        # QEQ charges (held fixed in the gradient, as in GULP)
+        p = engine.p
+        chi = np.array([p['chi_' + s] for s in engine.atom_name], dtype=np.float64)
+        gamma = np.array([p['gamma_' + s] for s in engine.atom_name], dtype=np.float64)
+        mu = np.array([p['mu_' + s] for s in engine.atom_name], dtype=np.float64)
+        q = qeq_charges(chi, gamma, mu, positions, cell,
+                        rcutoff=10.0, itmax=100, tol=1.0e-8)
+        qij = np.outer(q, q) * 14.39975840
 
-def taper(r,rmin=0.001,rmax=0.002):
-    ''' taper function for bond-order '''
-    r3    = np.where(r>rmax,1.0,0.0) # r > rmax then 1 else 0
+        # angle / torsion / hydrogen-bond parameter arrays
+        P = engine.P
+        if len(angs):
+            P.update(get_pangle(p, engine.atom_name, len(engine.p_ang),
+                                engine.p_ang, len(angs), angs.tolist()))
+        if len(tors):
+            P.update(get_ptorsion(p, engine.atom_name, len(engine.p_tor),
+                                  engine.p_tor, len(tors), tors.tolist()))
+        if len(hbs):
+            P.update(get_phb(p, engine.atom_name, len(engine.p_hb),
+                             engine.p_hb, len(hbs), hbs.tolist()))
 
-    ok    = np.logical_and(r<=rmax,r>rmin)      # rmin < r < rmax  = r else 0
-    r2    = np.where(ok,r,0.0)
-    r20   = np.where(ok,1.0,0.0)
+        return dict(cell=cell, rcell=rcell, positions=positions,
+                    vr=vr, r=r, angs=angs, tors=tors, hbs=hbs,
+                    q=q, qij=qij, P=P)
 
-    rterm = np.divide(1.0,np.power(rmin-rmax,3)+0.0000001)
-    rm    = rmin*r20
-    rd    = rm - r2
-    trm1  = rm + 2.0*r2 - 3.0*rmax*r20
-    r22   = rterm*rd*rd*trm1
-    return r22+r3
+    # -- neural-network helpers (ReaxFF-nn extension) -----------------------
+    def _f_nn(self, pre, x_list, layer):
+        """Differentiable multi-layer perceptron (port of irff_np.f_nn)."""
+        m = self._engine.m
+        X = A.expand(A.stack(x_list, axis=2), 2)
+        o = A.sigmoid(A.matmul(X, m[pre + 'wi']) + m[pre + 'bi'])
+        for l in range(layer):
+            o = A.sigmoid(A.matmul(o, m[pre + 'w'][l]) + m[pre + 'b'][l])
+        o = A.sigmoid(A.matmul(o, m[pre + 'wo']) + m[pre + 'bo'])
+        return A.squeeze(o)
 
-def fvr(x):
-    xi  = np.expand_dims(x,axis=0)
-    xj  = np.expand_dims(x,axis=1) 
-    vr  = xj - xi
-    return vr
+    def _message_passing(self, bop, bop_si, bop_pi, bop_pp, Deltap, eye):
+        """Port of irff_np.message_passing (MessageFunction 3)."""
+        engine = self._engine
+        m = engine.m
+        layer = engine.mf_layer[1]
+        H = [bop]
+        Hsi, Hpi, Hpp = [bop_si], [bop_pi], [bop_pp]
+        D = [Deltap]
+        for _t in range(1, engine.messages + 1):
+            Di = A.expand(D[-1], 0) * eye
+            Dj = A.expand(D[-1], 1) * eye
+            Dbi = Di - H[-1]
+            Dbj = Dj - H[-1]
+            Fi = self._f_nn('fm', [Dbj, H[-1], Dbi], layer)
+            Fj = A.transpose(Fi, axes=[1, 0, 2])
+            F = Fi * Fj
+            Hsi.append(Hsi[-1] * F[:, :, 0])
+            Hpi.append(Hpi[-1] * F[:, :, 1])
+            Hpp.append(Hpp[-1] * F[:, :, 2])
+            H.append(Hsi[-1] + Hpi[-1] + Hpp[-1])
+            D.append(A.sum(H[-1], axis=1))
+        return Hsi[-1], Hpi[-1], Hpp[-1], H[-1]
 
-def fr(vr):
-    R   = np.sqrt(np.sum(vr*vr,axis=2))
-    return R
+    # -- energy expression --------------------------------------------------
+    def _energy(self, pos_var, prep, return_components=False, cell_var=None):
+        """Return the total energy as a differentiable ``Var`` scalar.
 
-def sigmoid(x):
-    s = 1.0/(1.0+np.exp(-x))
-    return s
+        When ``cell_var`` is given it is the differentiable cell; the inverse
+        cell is obtained by :func:`_ad.inv`.  This makes the energy derivative
+        w.r.t. strain analytic, including periodic-image shift contributions.
+        """
+        P = prep['P']
+        p = self._engine.p
+        if cell_var is None:
+            cell = prep['cell']
+            rcell = prep['rcell']
+        else:
+            cell = cell_var
+            rcell = A.inv(cell_var)
+        rcbo = np.asarray(self._engine.rcbo, dtype=np.float64)
+        botol = self._engine.botol
+        atol = self._engine.atol
+        hbtol = self._engine.hbtol
+        n = len(pos_var)
 
-def relu(x):
-    return np.maximum(0, x)
+        # -- minimum-image distances (differentiable) -----------------------
+        vr = A.expand(pos_var, 0) - A.expand(pos_var, 1)
+        vrf = A.matmul(vr, rcell)
+        vrf = A.where(vrf.value - 0.5 > 0, vrf - 1.0, vrf)
+        vrf = A.where(vrf.value + 0.5 < 0, vrf + 1.0, vrf)
+        vr = A.matmul(vrf, cell)
+        r2 = A.sum(vr * vr, axis=2) + self.safety
+        r = A.sqrt(r2)
 
+        # -- bond orders -----------------------------------------------------
+        frc = A.where(np.logical_or(r.value > rcbo, r.value <= 0.0001), 0.0, 1.0)
+        bodiv1 = r / P['rosi']
+        bopow1 = A.power(bodiv1, P['bo2'])
+        eterm1 = (1.0 + botol) * A.exp(P['bo1'] * bopow1) * frc
+        bodiv2 = r / P['ropi']
+        bopow2 = A.power(bodiv2, P['bo4'])
+        eterm2 = A.exp(P['bo3'] * bopow2) * frc
+        bodiv3 = r / P['ropp']
+        bopow3 = A.power(bodiv3, P['bo6'])
+        eterm3 = A.exp(P['bo5'] * bopow3) * frc
 
-class IRFF(Calculator,IRFF_NP):
-    '''Intelligent Machine-Learning ASE calculator based on LAMMPS Python module
-       Modified from ASE LAMMPSlib.py
-    '''
-    name = "IRFF"
-    implemented_properties = ["energy", "free_energy", "forces", # "stress",
-                              "energies"]
+        bop_si = _taper(eterm1, botol, 2.0 * botol) * (eterm1 - botol)
+        bop_pi = _taper(eterm2, botol, 2.0 * botol) * eterm2
+        bop_pp = _taper(eterm3, botol, 2.0 * botol) * eterm3
+        bop = bop_si + bop_pi + bop_pp
+        Deltap = A.sum(bop, axis=1)
 
-    # parameters to choose options in LAMMPSRUN
-    ase_parameters: Dict[str, Any] = dict(
-        specorder=None,
-        atorder=True,
-        always_triclinic=False,
-        reduce_cell=False,
-        keep_alive=True,
-        keep_tmp_files=True,
-        no_data_file=False,
-        tmp_dir='./',
-        files=[],  # usually contains potential parameters
-        verbose=False,
-        write_velocities=False,
-        binary_dump=True,  # bool - use binary dump files (full
-                           # precision but long long ids are casted to
-                           # double)
-        lammps_options="-echo log -screen none -log /dev/stdout",
-        trajectory_out=None,  # file object, if is not None the
-                              # trajectory will be saved in it
-    )
+        # f1 / f2 / f3
+        Dv = A.expand(Deltap - P['val'], 0)
+        dexpf2 = A.exp(-P['boc1'] * Dv)
+        f_2 = dexpf2 + dexpf2.T
+        dexpf3 = A.exp(-P['boc2'] * Dv)
+        f3log = A.log(0.5 * (dexpf3 + dexpf3.T))
+        f_3 = (-1.0 / P['boc2']) * f3log
+        VAL = A.expand(P['val'], 1)
+        VALt = A.expand(P['val'], 0)
+        f_1 = 0.5 * ((VAL + f_2) / (VAL + f_2 + f_3) +
+                     (VALt + f_2) / (VALt + f_2 + f_3))
 
-    # parameters forwarded to LAMMPS
-    lammps_parameters = dict(
-        boundary=None,  # bounadry conditions styles
-        units="real",  # str - Which units used; some potentials
-                        # require certain units
-        atom_style="charge",
-        special_bonds=None,
-        # potential informations
-        pair_style="reaxff control nn yes checkqeq yes",
-        pair_coeff=None,
-        masses=None,
-        pair_modify=None,
-        # variables controlling the output
-        thermo_args=[
-            "step", "temp", "press", "cpu", "pxx", "pyy", "pzz",
-            "pxy", "pxz", "pyz", "ke", "pe", "etotal", "vol", "lx",
-            "ly", "lz", "atoms", ],
-        dump_properties=["id", "type", "x", "y", "z", "vx", "vy",
-                         "vz", "fx", "fy", "fz", ],
-        dump_period=1,  # period of system snapshot saving (in MD steps)
-    )
+        # f4 / f5
+        D_boc = Deltap - P['valboc']
+        DELTA = A.expand(D_boc, 1)
+        DELTAt = DELTA.T
+        df4 = P['boc4'] * bop * bop - DELTA
+        f4r = A.exp(-P['boc3'] * df4 + P['boc5'])
+        df5 = P['boc4'] * bop * bop - DELTAt
+        f5r = A.exp(-P['boc3'] * df5 + P['boc5'])
+        f_4 = 1.0 / (1.0 + f4r)
+        f_5 = 1.0 / (1.0 + f5r)
 
-    default_parameters = dict(ase_parameters, **lammps_parameters)
+        f11 = A.where(np.asarray(P['ovcorr']) >= 0.0001, f_1, 1.0)
+        cond13 = np.logical_and(np.asarray(P['ovcorr']) >= 0.0001,
+                                np.asarray(P['corr13']) >= 0.0001)
+        f12 = A.where(cond13, f_1, 1.0)
+        F11 = f11 * f12
+        F45_ = f_4 * f_5
+        F45 = A.where(np.asarray(P['corr13']) >= 0.0001, F45_, 1.0)
+        F = F11 * F45
+        bo0 = bop * f11 * F45
+        eye = 1.0 - np.eye(n)
 
-    def __init__(self,
-                 mol=None,atoms=None,
-                 libfile='ffield.json',
-                 vdwcut=10.0,
-                 hbshort=6.75,hblong=7.5,
-                 label="IRFF", 
-                 active_learning=False,
-                 *args,**kwargs):
-        Calculator.__init__(self,label=label, **kwargs)
-        IRFF_NP.__init__(self,atoms=atoms,nn=True,wf=True,libfile=libfile)
+        if self.nn:
+            # ReaxFF-nn: message passing replaces the bond-order correction
+            bosi, bopi, bopp, bo0 = self._message_passing(
+                bop, bop_si, bop_pi, bop_pp, Deltap, eye)
+            bo = A.relu(bo0 - atol * eye)
+            bso = P['ovun1'] * P['Desi'] * bo0
+            Delta = A.sum(bo0, axis=1)
+            Dv = A.expand(Delta - P['val'], 0)  # get_ebond recomputes Dv
+            ef = self._engine.EnergyFunction
+            if ef == 1:
+                nn_esi = self._f_nn('fe', [bosi, bopi, bopp],
+                                    self._engine.be_layer[1])
+                esi = P['Desi'] * nn_esi * A.where(bo0.value < 1.0e-7, 0.0, 1.0)
+            elif ef == 0:
+                powb = A.power(bosi + self.safety, P['be2'])
+                expb = A.exp(P['be1'] * (1.0 - powb))
+                esi = (P['Desi'] * bosi * expb + P['Depi'] * bopi +
+                       P['Depp'] * bopp)
+            else:
+                raise NotImplementedError('EnergyFunction %d' % ef)
+            Ebond = 0.5 * A.sum(-esi)
+        else:
+            bo = A.relu(bo0 - atol * eye)
+            bopi = bop_pi * F
+            bopp = bop_pp * F
+            bosi = A.relu(bo0 - bopi - bopp)
+            bso = P['ovun1'] * P['Desi'] * bo0
+            Delta = A.sum(bo0, axis=1)
+            powb = A.power(bosi + self.safety, P['be2'])
+            expb = A.exp(P['be1'] * (1.0 - powb))
+            esi = (P['Desi'] * bosi * expb + P['Depi'] * bopi +
+                   P['Depp'] * bopp)
+            Ebond = 0.5 * A.sum(-esi)
 
-        self.prism  = None
-        self.calls  = 0
-        self.forces = None
-        # thermo_content contains data "written by" thermo_style.
-        # It is a list of dictionaries, each dict (one for each line
-        # printed by thermo_style) contains a mapping between each
-        # custom_thermo_args-argument and the corresponding
-        # value as printed by lammps. thermo_content will be
-        # re-populated by the read_log method.
-        self.thermo_content = []
+        fbo = _taper(bo0, atol, 2.0 * atol)
+        fhb = _taper(bo0, hbtol, 2.0 * hbtol)
 
-        symbols = atoms.get_chemical_symbols()
-        self.species = sorted(set(symbols))
-        sp      = ' '.join(self.species)
-        self.parameters['pair_coeff'] = ['* * ffield {:s}'.format(sp)]
-        self.masses = {s:atomic_masses[atomic_numbers[s]] for s in self.species } 
+        # -- lone pair / over- and under-coordination ------------------------
+        NLPOPT = 0.5 * (P['vale'] - P['val'])
+        Delta_e = 0.5 * (Delta - P['vale'])
+        DE = A.relu(-A.ceil(Delta_e))
+        nlp = DE + A.exp(-P['lp1'] * 4.0 * A.square(1.0 + Delta_e + DE))
+        Delta_lp = NLPOPT - nlp
+        Dlp = Delta - P['val'] - Delta_lp
+        Dpil = A.sum(A.expand(Dlp, 0) * (bopi + bopp), axis=1)
+        explp = 1.0 + A.exp(-75.0 * Delta_lp)
+        Elone = A.sum(P['lp2'] * Delta_lp / explp)
 
-        if self.parameters['tmp_dir'] is not None:                   ## del
-           # If tmp_dir is pointing somewhere, don't remove stuff!
-           self.parameters['keep_tmp_files'] = True
-        self._lmp_handle = None  # To handle the lmp process
+        so = A.sum(P['ovun1'] * P['Desi'] * bo0, axis=1)
+        lpcorr = Delta_lp / (1.0 + P['ovun3'] * A.exp(P['ovun4'] * Dpil))
+        Delta_lpcorr = Dv[0] - lpcorr
+        otrm1 = 1.0 / (Delta_lpcorr + P['val'])
+        otrm2 = 1.0 / (1.0 + A.exp(P['ovun2'] * Delta_lpcorr))
+        Eover = A.sum(so * otrm1 * Delta_lpcorr * otrm2)
 
-        self.active_learning = active_learning
+        expeu1 = A.exp(P['ovun6'] * Delta_lpcorr)
+        eu1 = A.sigmoid(P['ovun2'] * Delta_lpcorr)
+        expeu3 = A.exp(P['ovun8'] * Dpil)
+        eu2 = 1.0 / (1.0 + P['ovun7'] * expeu3)
+        Eunder = A.sum(-P['ovun5'] * (1.0 - expeu1) * eu1 * eu2)
 
-    def get_lammps_command(self):
-        cmd = self.parameters.get('command')
+        # -- three-body (angle) terms ---------------------------------------
+        angs = prep['angs']
+        Eang = Epen = Etcon = 0.0
+        comp_dbg = {}
+        if len(angs):
+            ai, aj, ak = angs[:, 0], angs[:, 1], angs[:, 2]
+            Rij, Rjk, Rik = r[ai, aj], r[aj, ak], r[ai, ak]
+            cos_theta = (Rij * Rij + Rjk * Rjk - Rik * Rik) / (2.0 * Rij * Rjk)
+            cos_theta = A.where(cos_theta.value < -0.9999999999, -0.9999999999, cos_theta)
+            cos_theta = A.where(cos_theta.value > 0.9999999999, 0.9999999999, cos_theta)
+            theta = A.acos(cos_theta)
 
-        if cmd is None:
-           cmd = 'lammps -i in.lammps'
+            Dang = Delta - P['valang']
+            boaij, boajk = bo[ai, aj], bo[aj, ak]
+            fijk = fbo[ai, aj] * fbo[aj, ak]
+            dang = Dang[aj]
+            PBO = A.prod(A.exp(-A.power(bo + self.safety, 8)), axis=1)
+            sbo = A.sum(bopi + bopp, axis=1)[aj]
+            pbo = PBO[aj]
+            rnlp = nlp[aj]
+            SBO = sbo - (1.0 - pbo) * (dang + P['val8'] * rnlp)
+            ok1 = np.logical_and(SBO.value <= 1.0, SBO.value > 0.0)
+            S1 = A.where(ok1, SBO, 0.0)
+            SBO01 = A.where(ok1, A.power(S1, P['val9']), 0.0)
+            ok2 = np.logical_and(SBO.value < 2.0, SBO.value > 1.0)
+            F2 = A.where(ok2, 1.0, 0.0)
+            S2 = 2.0 * F2 - A.where(ok2, SBO, 0.0)
+            SBO12 = A.where(ok2, 2.0 - A.power(S2, P['val9']), 0.0)
+            SBO2 = A.where(SBO.value > 2.0, 1.0, 0.0)
+            SBO3 = SBO01 + SBO12 + 2.0 * SBO2
+            thet0 = (180.0 - P['theta0'] * (1.0 - A.exp(-P['val10'] * (2.0 - SBO3)))) / 57.29577951
+            thet = thet0 - theta
+            expang = A.exp(-P['val2'] * thet * thet)
+            f7 = ((1.0 - A.exp(-P['val3'] * A.power(boaij + self.safety, P['val4']))) *
+                  (1.0 - A.exp(-P['val3'] * A.power(boajk + self.safety, P['val4']))))
+            exp6 = A.exp(P['val6'] * dang)
+            exp7 = A.exp(-P['val7'] * dang)
+            f8 = P['val5'] - (P['val5'] - 1.0) * (2.0 + exp6) / (1.0 + exp6 + exp7)
+            Eang = A.sum(fijk * f7 * f8 * (P['val1'] - P['val1'] * expang))
+            if return_components:
+                comp_dbg.update(theta=theta, SBO3=SBO3, thet0=thet0, f7=f7,
+                                f8=f8, fijk=fijk, sbo=sbo)
 
-        opts = self.parameters.get('lammps_options')
+            Dvang = Dv[0][aj]
+            exp3 = A.exp(-P['pen3'] * Dvang)
+            exp4 = A.exp(P['pen4'] * Dvang)
+            f9 = (2.0 + exp3) / (1.0 + exp3 + exp4)
+            Epen = A.sum(P['pen1'] * f9 *
+                         A.exp(-P['pen2'] * (boaij - 2.0) ** 2) *
+                         A.exp(-P['pen2'] * (boajk - 2.0) ** 2) * fijk)
 
-        if opts is not None:
-            cmd = f'{cmd} {opts}'
-        return cmd
+            Dcoa = (Delta - P['valboc'])[aj]
+            Di, Dk = Delta[ai], Delta[ak]
+            texp0 = P['coa1'] / (1.0 + A.exp(P['coa2'] * Dcoa))
+            texp1 = A.exp(-P['coa3'] * (Di - boaij) ** 2)
+            texp2 = A.exp(-P['coa3'] * (Dk - boajk) ** 2)
+            texp3 = A.exp(-P['coa4'] * (boaij - 1.5) ** 2)
+            texp4 = A.exp(-P['coa4'] * (boajk - 1.5) ** 2)
+            Etcon = A.sum(texp0 * texp1 * texp2 * texp3 * texp4 * fijk)
 
-    def clean(self, force=False):
-        self._lmp_end()
-        if not self.parameters['keep_tmp_files'] or force:
-            shutil.rmtree(self.parameters['tmp_dir'])
+        # -- four-body (torsion) terms --------------------------------------
+        tors = prep['tors']
+        Etor = Efcon = 0.0
+        if len(tors):
+            ti, tj, tk, tl = (tors[:, 0], tors[:, 1], tors[:, 2], tors[:, 3])
+            rij, rjk, rkl = r[ti, tj], r[tj, tk], r[tk, tl]
+            vrjk = vr[tj, tk]
+            vrkl = vr[tk, tl]
+            vrjl = vrjk + vrkl
+            rjl = A.sqrt(A.sum(vrjl * vrjl, axis=1))
+            vrij = vr[ti, tj]
+            vril = vrij + vrjl
+            ril = A.sqrt(A.sum(vril * vril, axis=1))
+            vrik = vrij + vrjk
+            rik = A.sqrt(A.sum(vrik * vrik, axis=1))
+            rij2, rjk2, rkl2 = rij ** 2, rjk ** 2, rkl ** 2
+            rjl2, ril2, rik2 = rjl ** 2, ril ** 2, rik ** 2
+            c_ijk = (rij2 + rjk2 - rik2) / (2.0 * rij * rjk)
+            s_ijk = A.sqrt(A.abs(1.0 - c_ijk ** 2))
+            c_jkl = (rjk2 + rkl2 - rjl2) / (2.0 * rjk * rkl)
+            s_jkl = A.sqrt(A.abs(1.0 - c_jkl ** 2))
+            c_kjl = (rjk2 + rjl2 - rkl2) / (2.0 * rjk * rjl)
+            s_kjl = A.sqrt(A.abs(1.0 - c_kjl ** 2))
+            fz = rij2 + rjl2 - ril2 - 2.0 * rij * rjl * c_ijk * c_kjl
+            fm = rij * rjl * s_ijk * s_kjl
+            small = np.logical_and(fm.value <= 0.000001, fm.value >= -0.000001)
+            fm = A.where(small, 1.0, fm)
+            fac = A.where(small, 0.0, 1.0)
+            cos_w = 0.5 * fz * fac / fm
+            cos_w = A.where(cos_w.value > 0.9999999, 1.0, cos_w)
+            cos_w = A.where(cos_w.value < -0.999999, -1.0, cos_w)
+            w = A.acos(cos_w)
+            cos2w = A.cos(2.0 * w)
 
-    def check_state(self, atoms, tol=1.0e-10):
-        # Transforming the unit cell to conform to LAMMPS' convention for
-        # orientation (c.f. https://lammps.sandia.gov/doc/Howto_triclinic.html)
-        # results in some precision loss, so we use bit larger tolerance than
-        # machine precision here.  Note that there can also be precision loss
-        # related to how many significant digits are specified for things in
-        # the LAMMPS input file.
-        return Calculator.check_state(self, atoms, tol)
+            botij, botjk, botkl = bo[ti, tj], bo[tj, tk], bo[tk, tl]
+            fijkl = fbo[ti, tj] * fbo[tj, tk] * fbo[tk, tl]
+            Dj, Dk = Dang[tj], Dang[tk]
+            f_10 = ((1.0 - A.exp(-P['tor2'] * botij)) *
+                    (1.0 - A.exp(-P['tor2'] * botjk)) *
+                    (1.0 - A.exp(-P['tor2'] * botkl)))
+            delt = Dj + Dk
+            f11exp3 = A.exp(-P['tor3'] * delt)
+            f11exp4 = A.exp(P['tor4'] * delt)
+            f_11 = (2.0 + f11exp3) / (1.0 + f11exp3 + f11exp4)
+            bopjk = bopi[tj, tk]
+            expv2 = A.exp(P['tor1'] * (2.0 - bopjk - f_11) ** 2)
+            cos3w = A.cos(3.0 * w)
+            v1 = 0.5 * P['V1'] * (1.0 + cos_w)
+            v2 = 0.5 * P['V2'] * expv2 * (1.0 - cos2w)
+            v3 = 0.5 * P['V3'] * (1.0 + cos3w)
+            Etor = A.sum(fijkl * f_10 * s_ijk * s_jkl * (v1 + v2 + v3))
 
-    def calculate(self, atoms=None, properties=None, system_changes=None):
+            exptol = A.exp(-P['cot2'] * (atol - 1.5) ** 2)
+            expij = A.exp(-P['cot2'] * (botij - 1.5) ** 2) - exptol
+            expjk = A.exp(-P['cot2'] * (botjk - 1.5) ** 2) - exptol
+            expkl = A.exp(-P['cot2'] * (botkl - 1.5) ** 2) - exptol
+            f_12 = expij * expjk * expkl
+            prod_ = 1.0 + (A.cos(w) ** 2 - 1.0) * s_ijk * s_jkl
+            Efcon = A.sum(fijkl * f_12 * P['cot1'] * prod_)
+            if return_components:
+                comp_dbg.update(w=w, cos_w=cos_w, s_ijk=s_ijk, s_jkl=s_jkl,
+                                f_10=f_10, fijkl=fijkl, v1=v1, v2=v2, v3=v3,
+                                fz=fz, fm=fm, c_ijk=c_ijk, c_kjl=c_kjl,
+                                rij=rij, rjk=rjk, rjl=rjl, ril=ril, rik=rik)
+
+        # -- van der Waals and Coulomb --------------------------------------
+        Evdw = Ecoul = 0.0
+        qij = prep['qij']
+        d1 = np.triu(np.ones((n, n)), 0)
+        d2 = np.triu(np.ones((n, n)), 1)
+        gm3 = A.power(1.0 / P['gamma'], 3.0)
+        for nc, (i, j, k) in enumerate((a, b, c)
+                                       for a in range(-1, 2)
+                                       for b in range(-1, 2)
+                                       for c in range(-1, 2)):
+            shift = cell[0] * i + cell[1] * j + cell[2] * k
+            vr_ = vr + shift
+            rr_ = A.sqrt(A.sum(vr_ * vr_, axis=2) + self.safety)
+            fv_ = A.where(np.logical_and(rr_.value > 0.0000001,
+                                         rr_.value <= self.vdwcut), 1.0, 0.0)
+            fv = fv_ * (d1 if nc < 13 else d2)
+            # GULP/irff_np evaluate the vdW tapering at the *shifted* distance
+            rr = A.power(rr_, P['vdw1']) + A.power(1.0 / P['gammaw'], P['vdw1'])
+            f_13 = A.power(rr, 1.0 / P['vdw1'])
+            tpc = (1.0 - 35.0 / self.vdwcut ** 4 * rr_ ** 4 +
+                   84.0 / self.vdwcut ** 5 * rr_ ** 5 -
+                   70.0 / self.vdwcut ** 6 * rr_ ** 6 +
+                   20.0 / self.vdwcut ** 7 * rr_ ** 7)
+            if getattr(self._engine, 'vdwnn', False) and self._engine.VdwFunction == 1:
+                tpv = self._f_nn('fv', [rr_], self._engine.vdw_layer[1])
+            else:
+                tpv = tpc
+            expvdw1 = A.exp(0.5 * P['alfa'] * (1.0 - f_13 / (2.0 * P['rvdw'])))
+            expvdw2 = expvdw1 * expvdw1
+            Evdw = Evdw + A.sum(fv * tpv * P['Devdw'] * (expvdw2 - 2.0 * expvdw1))
+            rth = A.power(rr_ ** 3 + gm3, 1.0 / 3.0)
+            Ecoul = Ecoul + A.sum(fv * tpc * qij / rth)
+
+        # -- hydrogen bond ---------------------------------------------------
+        hbs = prep['hbs']
+        Ehb = 0.0
+        if len(hbs):
+            hi, hj, hk = hbs[:, 0], hbs[:, 1], hbs[:, 2]
+            BOhb = bo0[hi, hj]
+            fhb_hb = fhb[hi, hj]
+            rij = r[hi, hj]
+            vrij = vr[hi, hj]
+            vrjk_ = vr[hj, hk]
+            exphb1 = 1.0 - A.exp(-P['hb1'] * BOhb)
+            for i in range(-1, 2):
+                for j in range(-1, 2):
+                    for k in range(-1, 2):
+                        shift = cell[0] * i + cell[1] * j + cell[2] * k
+                        vrjk = vrjk_ + shift
+                        rjk2 = A.sum(vrjk * vrjk, axis=1)
+                        rjk = A.sqrt(rjk2)
+                        vrik = vrij + vrjk
+                        rik = A.sqrt(A.sum(vrik * vrik, axis=1))
+                        cos_th = (rij * rij + rjk2 - rik * rik) / (2.0 * rij * rjk)
+                        hbthe = 0.5 - 0.5 * cos_th
+                        frhb = _rtaper(rik, self.hbshort, self.hblong)
+                        hbsum = P['rohb'] / rjk + rjk / P['rohb'] - 2.0
+                        exphb2 = A.exp(-P['hb2'] * hbsum)
+                        Ehb = Ehb + A.sum(fhb_hb * frhb * P['Dehb'] *
+                                          exphb1 * exphb2 * hbthe * hbthe)
+
+        # -- self energy (constant w.r.t. positions, GULP convention) --------
+        Eself = A.sum(prep['q'] * (P['chi'] + prep['q'] * P['mu']))
+
+        if return_components:
+            comp_dbg.update(ebond=Ebond, elone=Elone, eover=Eover, eunder=Eunder,
+                        eang=Eang, epen=Epen, etcon=Etcon, etor=Etor,
+                        efcon=Efcon, evdw=Evdw, ecoul=Ecoul, ehb=Ehb,
+                        eself=Eself, bo0=bo0, bop=bop, Delta=Delta,
+                        r=r)
+            return comp_dbg
+        total = (Ebond + Elone + Eover + Eunder + Eang + Epen + Etcon +
+                 Etor + Efcon + Evdw + Ecoul + Ehb + Eself)
+        # zpe = -sum(atomic reference energies) + emol; constant w.r.t. geometry
+        return total + getattr(self._engine, 'zpe', 0.0)
+
+    # -- ASE Calculator API --------------------------------------------------
+    def calculate(self, atoms=None, properties=None, system_changes=all_changes):
         if properties is None:
             properties = self.implemented_properties
-        if system_changes is None:
-            system_changes = all_changes
         Calculator.calculate(self, atoms, properties, system_changes)
-        self.get_bond_energy(atoms=atoms)
-        self.run()
+        atoms = self.atoms
 
-    def _lmp_alive(self):
-        # Return True if this calculator is currently handling a running
-        # lammps process
-        return self._lmp_handle and not isinstance(
-            self._lmp_handle.poll(), int
-        )
+        symbols = tuple(atoms.get_chemical_symbols())
+        if self._engine is None or symbols != self._engine_symbols:
+            self._setup_engine(atoms)
+        prep = self._prepare(atoms)
 
-    def _lmp_end(self):
-        # Close lammps input and wait for lammps to end. Return process
-        # return value
-        if self._lmp_alive():
-            # !TODO: handle lammps error codes
-            try:
-                self._lmp_handle.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                self._lmp_handle.kill()
-                self._lmp_handle.communicate()
-            err = self._lmp_handle.poll()
-            assert err is not None
-            return err
+        tape = A.Tape()
+        pos_var = tape.variable(prep['positions'])
+        cell_var = tape.variable(prep['cell']) if self.CalStress else None
+        energy = self._energy(pos_var, prep, cell_var=cell_var)
+        energy.backward()
+        grad = pos_var.grad.copy()
+        self.results['energy'] = float(energy.value)
+        self.results['forces'] = -grad
 
-    def set_missing_parameters(self):
-        """Verify that all necessary variables are set.
+        if self.CalStress:
+            # dE/deps = grad.T @ positions + cell_grad @ cell.T
+            # (strain acts as positions -> (I+eps) positions, cell -> (I+eps) cell)
+            cell_grad = cell_var.grad
+            cell = prep['cell']
+            dEde = (grad.T @ prep['positions'] +
+                    cell_grad @ cell.T)
+            stress = 0.5 * (dEde + dEde.T) / atoms.get_volume()
+            self.results['stress'] = stress.flat[[0, 4, 8, 5, 2, 1]]
+        return self.results
+
+    @staticmethod
+    def analytic_stress(grad, positions, volume, voigt=True):
+        """Analytic stress from the energy gradient (GULP strain convention).
+
+        For a homogeneous strain eps, r_i -> (I + eps) r_i, so by the chain
+        rule dE/deps = sum_i (dE/dr_i) (r_i)^T = grad.T @ positions.  GULP's
+        ``strfin.F90`` reports stress = (1/V) dE/deps (positive in tension),
+        which is also the ASE convention.  This is the analytic virial: no
+        extra energy evaluations are needed beyond the force calculation.
         """
-        symbols = self.atoms.get_chemical_symbols()
-        # If unspecified default to atom types in alphabetic order
-        if not self.parameters.get('specorder'):
-            self.parameters['specorder'] = sorted(set(symbols))
+        stress = grad.T @ positions / volume  # (3, 3), dE/deps / V
+        stress = 0.5 * (stress + stress.T)    # remove round-off asymmetry
+        if voigt:
+            return stress.flat[[0, 4, 8, 5, 2, 1]]
+        return stress
 
-        # !TODO: handle cases were setting masses actual lead to errors
-        if not self.parameters.get('masses'):
-            self.parameters['masses'] = []
-            for type_id, specie in enumerate(self.parameters['specorder']):
-                mass = atomic_masses[chemical_symbols.index(specie)]
-                self.parameters['masses'] += [
-                    f"{type_id + 1:d} {mass:f}"
-                ]
+    def calculate_numerical_stress(self, atoms, d=1.0e-5, voigt=True):
+        """Reference finite-difference stress, kept for verification only."""
+        stress = np.zeros((3, 3), dtype=float)
+        cell = atoms.cell.copy()
+        volume = atoms.get_volume()
+        symbols = tuple(atoms.get_chemical_symbols())
+        if self._engine is None or symbols != self._engine_symbols:
+            self._setup_engine(atoms)
 
-        # set boundary condtions
-        if not self.parameters.get('boundary'):
-            b_str = " ".join(["fp"[int(x)] for x in self.atoms.pbc])
-            self.parameters['boundary'] = b_str
+        def energy_of(new_cell):
+            tmp = atoms.copy()
+            tmp.calc = None
+            tmp.set_cell(new_cell, scale_atoms=True)
+            prep = self._prepare(tmp)
+            tape = A.Tape()
+            pv = tape.variable(prep['positions'])
+            e = self._energy(pv, prep)
+            return float(e.value)
 
-    def run(self, set_atoms=False):
-        # !TODO: split this function
-        """Method which explicitly runs LAMMPS."""
-        pbc = self.atoms.get_pbc()
-        if all(pbc):
-            cell = self.atoms.get_cell()
-        elif not any(pbc):
-            # large enough cell for non-periodic calculation -
-            # LAMMPS shrink-wraps automatically via input command
-            #       "periodic s s s"
-            # below
-            cell = 2 * np.max(np.abs(self.atoms.get_positions())) * np.eye(3)
-        else:
-            warnings.warn(
-                "semi-periodic ASE cell detected - translation "
-                + "to proper LAMMPS input cell might fail"
-            )
-            cell = self.atoms.get_cell()
-        self.prism = Prism(cell)
+        for i in range(3):
+            x = np.eye(3)
+            x[i, i] += d
+            eplus = energy_of(np.dot(cell, x))
+            x[i, i] -= 2.0 * d
+            eminus = energy_of(np.dot(cell, x))
+            stress[i, i] = (eplus - eminus) / (2.0 * d * volume)
+            x[i, i] += d
+            j = i - 2
+            x[i, j] = d
+            x[j, i] = d
+            eplus = energy_of(np.dot(cell, x))
+            x[i, j] = -d
+            x[j, i] = -d
+            eminus = energy_of(np.dot(cell, x))
+            stress[i, j] = stress[j, i] = (eplus - eminus) / (4.0 * d * volume)
 
-        self.set_missing_parameters()
-        self.calls += 1
+        if voigt:
+            return stress.flat[[0, 4, 8, 5, 2, 1]]
+        return stress
 
-        # change into subdirectory for LAMMPS calculations
-        tempdir = self.parameters['tmp_dir']
 
-        # setup file names for LAMMPS calculation
-        label = f"{self.label}{self.calls:>06}"
-        lammps_in = 'in.lammps'
-        lammps_log = 'log.lammps'
-        lammps_trj = 'lammps.trj'
-        if self.parameters['no_data_file']:
-            lammps_data = None
-        else:
-            lammps_data = 'data.lammps'
-            write_lammps_data(
-                lammps_data,
-                self.atoms,
-                specorder=self.parameters['specorder'],
-                force_skew=self.parameters['always_triclinic'],
-                # reduce_cell=self.parameters['reduce_cell'],
-                velocities=self.parameters['write_velocities'],
-                prismobj=self.prism,
-                units=self.parameters['units'],
-                atom_style=self.parameters['atom_style'],
-            )
+# ---------------------------------------------------------------------------
+# gpevo-friendly helper
+# ---------------------------------------------------------------------------
+def opt(atoms, calc=None, steps=1000, fmax=0.05, optimizer=BFGS,
+        logfile=None, **kwargs):
+    """Relax ``atoms`` with an ASE optimizer using an attached calculator.
 
-            #lammps_data = lammps_data_fd.name
-            #lammps_data_fd.flush()
-
-        # see to it that LAMMPS is started
-        if not self._lmp_alive():
-            command = self.get_lammps_command()
-            # Attempt to (re)start lammps
-            self._lmp_handle = subprocess.Popen(
-                shlex.split(command, posix=(os.name == "posix")),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                encoding='ascii',
-            )
-        lmp_handle = self._lmp_handle
-
-        # Create thread reading lammps stdout (for reference, if requested,
-        # also create lammps_log, although it is never used)
-
-        fd = lmp_handle.stdout
-        thr_read_log = Thread(target=self.read_lammps_log, args=(fd,))
-        thr_read_log.start()
-
-        # write LAMMPS input (for reference, also create the file lammps_in,
-        # although it is never used)
-        # print(lmp_handle.stdin)
-        fd = 'in.lammps'
-
-        writeLammpsIn(log='/dev/stdout',timestep=0.1,total=0,
-              species=self.species,
-              masses=self.masses,
-              pair_style= self.parameters['pair_style'],  # without lg set lgvdw no
-              pair_coeff=self.parameters['pair_coeff'],
-              fix = 'fix    fix_nve all nve',
-              natoms=len(self.atoms),
-              fix_modify = ' ',
-              dump_interval=1,more_commond = ' ',
-              thermo_style ='thermo_style custom step temp press cpu pxx pyy pzz pxy pxz pyz ke pe etotal vol lx ly lz atoms',
-              dump='all custom 1 lammps.trj id type x y z vx vy vz fx fy fz',
-              units=self.parameters['units'],
-              atom_style=self.parameters['atom_style'],
-              data=lammps_data,
-              clear='clear')
-        # Wait for log output to be read (i.e., for LAMMPS to finish)
-        # and close the log file if there is one
-        thr_read_log.join()
-
-        if not self.parameters['keep_alive']:
-            self._lmp_end()
-
-        exitcode = lmp_handle.poll()
-        if exitcode and exitcode != 0:
-            raise RuntimeError(
-                "LAMMPS exited in {} with exit code: {}."
-                "".format(tempdir, exitcode)
-            )
-
-        # A few sanity checks
-        if len(self.thermo_content) == 0:
-            raise RuntimeError("Failed to retrieve any thermo_style-output")
-        if int(self.thermo_content[-1]["atoms"]) != len(self.atoms):
-            # This obviously shouldn't happen, but if prism.fold_...() fails,
-            # it could
-            raise RuntimeError("Atoms have gone missing")
-
-        trj_atoms = read_lammps_dump(
-            infileobj=lammps_trj,
-            order=self.parameters['atorder'],
-            index=-1,
-            prismobj=self.prism,
-            specorder=self.parameters['specorder'],
-        )
-
-        if set_atoms:
-            self.atoms = trj_atoms.copy()
-
-        self.forces = trj_atoms.get_forces()
-        
-        # !TODO: trj_atoms is only the last snapshot of the system; Is it
-        #        desirable to save also the inbetween steps?
-        if self.parameters['trajectory_out'] is not None:
-            # !TODO: is it advisable to create here temporary atoms-objects
-            self.trajectory_out.write(trj_atoms)
-
-        tc = self.thermo_content[-1]
-        self.results["energy"] = convert(
-            tc["pe"], "energy", self.parameters["units"], "ASE"
-        )
-        self.results["free_energy"] = self.results["energy"]
-        self.results['forces'] = convert(self.forces.copy(),
-                                         'force',
-                                         self.parameters['units'],
-                                         'ASE')
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        self._lmp_end()
-
-    def read_lammps_log(self, fileobj):
-        # !TODO: somehow communicate 'thermo_content' explicitly
-        """Method which reads a LAMMPS output log file."""
-
-        # read_log depends on that the first (three) thermo_style custom args
-        # can be capitalized and matched against the log output. I.e.
-        # don't use e.g. 'ke' or 'cpu' which are labeled KinEng and CPU.
-        mark_re = r"^\s*" + r"\s+".join(
-            [x.capitalize() for x in self.parameters['thermo_args'][0:3]]
-        )
-        
-        _custom_thermo_mark = re_compile(mark_re)
-
-        # !TODO: regex-magic necessary?
-        # Match something which can be converted to a float
-        f_re = r"([+-]?(?:(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?|nan|inf))"
-        n_args = len(self.parameters["thermo_args"])
-        # Create a re matching exactly N white space separated floatish things
-        _custom_thermo_re = re_compile(
-            r"^\s*" + r"\s+".join([f_re] * n_args) + r"\s*$", flags=IGNORECASE
-        )
-
-        thermo_content = []
-        line = fileobj.readline()
-        # print('read lammps log ...\n',line)
-        while line and line.strip() != CALCULATION_END_MARK:
-            # check error
-            if 'ERROR:' in line:
-                raise RuntimeError(f'LAMMPS exits with error message: {line}')
-
-            # get thermo output
-            if _custom_thermo_mark.match(line):
-                while True:
-                    line = fileobj.readline()
-                    if 'WARNING:' in line:
-                        continue
-
-                    bool_match = _custom_thermo_re.match(line)
-                    if not bool_match:
-                        break
-
-                    # create a dictionary between each of the
-                    # thermo_style args and it's corresponding value
-                    thermo_content.append(
-                        dict(
-                            zip(
-                                self.parameters['thermo_args'],
-                                map(float, bool_match.groups()),
-                            )
-                        )
-                    )
-            else:
-                line = fileobj.readline()
-
-        self.thermo_content = thermo_content
-        lines=fileobj.readlines()
-        if not thermo_content:
-            print('error encoutered when read lammps log: \n')
-            for l in lines:
-                print(l,end=' ')
-
-    def get_bond_energy(self,atoms=None):
-        cell      = atoms.get_cell()                    # cell is object now
-        cell      = cell[:].astype(dtype=np.float32)
-        rcell     = np.linalg.inv(cell).astype(dtype=np.float32)
-
-        positions = atoms.get_positions()
-        xf        = np.dot(positions,rcell)
-        xf        = np.mod(xf,1.0)
-        positions = np.dot(xf,cell).astype(dtype=np.float32)
-        self.get_ebond(cell,rcell,positions)
-            
-
-def writeLammpsIn(log='lmp.log',timestep=0.1,total=200, data=None,restart=None,
-              species=['C','H','O','N'],
-              bond_cutoff={'H-H':1.2,'H-C':1.6,'H-O':1.6,'H-N':1.6,
-                           'C-C':2.0,'other':2.0},
-              pair_coeff ='* * ffield C H O N',
-              pair_style = 'reaxff control nn yes checkqeq yes',  # without lg set lgvdw no
-              fix = 'fix   1 all npt temp 800 800 100.0 iso 10000 10000 100',
-              fix_modify = ' ',
-              more_commond = ' ',
-              dump_interval=10,
-              freeatoms=None,natoms=None,
-              thermo_style ='thermo_style  custom step temp epair etotal press vol cella cellb cellc cellalpha cellbeta cellgamma pxx pyy pzz pxy pxz pyz',
-              restartfile=None,
-              **kwargs):
-    '''
-        pair_style     reaxff control.reax checkqeq yes
-        pair_coeff     * * ffield.reax.rdx C H O N
-        --- control ---
-        tabulate_long_range	0 ! denotes the granularity of long range tabulation, 0 means no tabulation
-        nbrhood_cutoff		3.5  ! near neighbors cutoff for bond calculations
-        hbond_cutoff		7.5  ! cutoff distance for hydrogen bond interactions
-        bond_graph_cutoff	0.3  ! bond strength cutoff for bond graphs
-        thb_cutoff		    0.001 ! cutoff value for three body interactions
-        nnflag              1    ! 0: do not use neural network potential
-        mflayer_m           9
-        mflayer_n           1
-        belayer_m           9
-        belayer_n           1
-    '''
-    random.seed()
-    species_name = {'H':'hydrogen','O':'oxygen','N': 'nitrogen','C':'carbon'}
-    fin = open('in.lammps','w')
- 
-    if 'clear' in kwargs:
-       print('clear   \n', file=fin)
-
-    if 'units' in kwargs:
-       units = kwargs['units']
-       print('units     {:s}'.format(kwargs['units']), file=fin)
-    else:
-       units = 'real'
-       print('units     real', file=fin)
-    if 'atom_style' in kwargs:
-       print('atom_style     {:s}'.format(kwargs['atom_style']), file=fin)
-    else:
-       print('atom_style     charge', file=fin)
-    print('  ', file=fin)
-    
-    if data != None and data != 'None':
-       print('read_data    {:s}'.format(data), file=fin)
-       if 'masses' in kwargs:
-          # print('masses  ', file=fin)
-          for i,s in enumerate(species):
-              print('mass',i+1,kwargs['masses'][s], file=fin)
-          print('  ', file=fin)
-       if 'T' in kwargs:
-          print('velocity     all create {:d} {:d}'.format(kwargs['T'],random.randint(0,10000)), file=fin)
-       else:
-          print('velocity     all create 300 {:d}'.format(random.randint(0,10000)), file=fin)
-    if restart != None and restart != 'None':
-       print('read_restart {:s}'.format(restart), file=fin)
-    print(' ', file=fin)
-
-    print('pair_style     {:s}'.format(pair_style), file=fin) 
-    if isinstance(pair_coeff, list):
-       for pc in pair_coeff:
-           print('pair_coeff     {:s}'.format(pc), file=fin)
-    else:
-       print('pair_coeff     {:s}'.format(pair_coeff), file=fin)
-    if pair_style.find('reaxff')>=0:
-       print('compute       reax all pair reaxff', file=fin)
-       print('variable eb   equal c_reax[1]', file=fin)
-       print('variable ea   equal c_reax[2]', file=fin)
-       print('variable elp  equal c_reax[3]', file=fin)
-       print('variable emol equal c_reax[4]', file=fin)
-       print('variable ev   equal c_reax[5]', file=fin)
-       print('variable epen equal c_reax[6]', file=fin)
-       print('variable ecoa equal c_reax[7]', file=fin)
-       print('variable ehb  equal c_reax[8]', file=fin)
-       print('variable et   equal c_reax[9]', file=fin)
-       print('variable eco  equal c_reax[10]', file=fin)
-       print('variable ew   equal c_reax[11]', file=fin)
-       print('variable ep   equal c_reax[12]', file=fin)
-       print('variable efi  equal c_reax[13]', file=fin)
-       print('variable eqeq equal c_reax[14]', file=fin)
-    print(' ', file=fin)
-    print('neighbor 2.5  bin', file=fin)
-    print('neigh_modify  every 1 delay 1 check no page 200000', file=fin)
-    print(' ', file=fin)
-    if freeatoms:
-       # fixatom = [i for i in range(natoms) if i not in free]
-       # print(freeatoms)
-       print('group  free id ',end=' ', file=fin)
-       for j in freeatoms:
-           print(j,end=' ', file=fin) 
-       print(' ', file=fin)
-       print('group  fixed subtract all free', file=fin)
-       print('fix    freeze fixed setforce 0.0 0.0 0.0', file=fin)
-       print(' ', file=fin)
-       fix = fix.replace('all','free')
-    print(fix, file=fin)
-    print(fix_modify, file=fin)
-    if pair_style.find('reaxff')>=0:
-       if freeatoms:
-          print('fix    rex free qeq/reaxff 1 0.0 10.0 1.0e-6 reaxff', file=fin)
-       else:
-          print('fix    rex all qeq/reaxff 1 0.0 10.0 1.0e-6 reaxff', file=fin)
-       # print('fix    sp  all reaxff/species 1 20 20  species.out', file=fin) # every 1 compute bond-order, per 20 av bo, and per 20 calc species
-    print(' ', file=fin)
-    print(more_commond, file=fin)
-    
-    if 'minimize' in kwargs:
-        print('min_style   cg', file=fin)
-        print('min_modify  line quadratic', file=fin)
-        print('minimize    {:s}'.format(kwargs['minimize']), file=fin)
-
-    print(' ', file=fin)
-    print('thermo        {:d}'.format(dump_interval), file=fin)
-    print(thermo_style, file=fin)
-    print(' ', file=fin)
-    # timestep = convert(timestep, "time", "ASE", units)
-    if units == 'metal':
-       timestep = timestep*0.001
-    print('timestep      {:f}'.format(timestep), file=fin)
-    print(' ', file=fin)
-    if 'dump' in kwargs:
-       print('dump dump_all {:s}'.format(kwargs['dump']), file=fin) 
-    else:
-       if pair_style.find('reaxff')>=0:
-          print('dump   1 all custom {:d} lammps.trj id type x y z q fx fy fz'.format(dump_interval), file=fin)
-       else:
-          print('dump   1 all custom {:d} lammps.trj id type x y z fx fy fz'.format(dump_interval), file=fin) 
-    print(' ', file=fin)
-    
-    print(' ', file=fin)
-    if restart:
-       print('restart       10000 restart', file=fin)
-    print('run           %d'  %total, file=fin)
-    print(' ', file=fin)
-    if restartfile is not None:
-       print('write_restart {:s}'.format(restartfile), file=fin)
-    print('log           %s'  %log, file=fin)
-    print('print \"__end_of_ase_invoked_calculation__\" ', file=fin)
-    fin.close()
+    Drop-in compatible with gpevo's ``calcdata()`` ``opt()`` hook: a gpevo
+    ``c == 'irff'`` (MACE-style) branch can call this with ``step=``, ``l=``,
+    ``t=``, ``n=`` and ``lib=``; only ``step`` is honoured, the GULP-specific
+    arguments are ignored because forces come from the attached calculator.
+    """
+    if 'step' in kwargs:
+        steps = kwargs.pop('step')
+    atoms = atoms.copy()
+    if calc is not None:
+        atoms.calc = calc
+    if atoms.calc is None:
+        raise ValueError('attach a calculator (e.g. IRFF) before optimisation')
+    dyn = optimizer(atoms, logfile=logfile)
+    dyn.run(fmax=fmax, steps=steps)
+    return atoms

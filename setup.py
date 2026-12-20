@@ -1,7 +1,10 @@
-from setuptools import setup, find_packages
-# from distutils.core import setup
-# from Cython.Distutils import build_ext
-# from Cython.Build import cythonize
+from setuptools import setup, find_packages, Extension
+import numpy
+
+try:
+    from Cython.Build import cythonize
+except ImportError:  # Cython is optional: the pure-numpy fallback still works
+    cythonize = None
 
 
 '''
@@ -32,6 +35,17 @@ __version__ = '1.8.0'
 install_requires = ['numpy','ase'] # ,'tensorflow','matplotlib','paramiko','argh','scikit-learn','cython']
 url = "https://gitee.com/fenggo/I-ReaxFF"
 
+# Cython kernels for the compute-heavy parts of the ASE calculator.  Building
+# them is optional: irff.irff falls back to numpy when the extension is absent.
+ext_modules = []
+if cythonize is not None:
+    ext_modules = cythonize(
+        [Extension('irff._reaxff_core', ['irff/_reaxff_core.pyx'],
+                   include_dirs=[numpy.get_include()])],
+        compiler_directives={'language_level': 3},
+        quiet=True,
+    )
+
 
 setup(name="irff",
       version=__version__,
@@ -43,7 +57,7 @@ setup(name="irff",
       license="LGPL",
       packages= find_packages(),
       package_data={'': ['*.gen','*.json','.pyx']},
-      # ext_modules=cythonize(['irff/neighbor.pyx','irff/getNeighbor.pyx'],annotate=True)
+      ext_modules=ext_modules,
       )
 
 
