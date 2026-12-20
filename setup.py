@@ -41,6 +41,8 @@ ext_modules = []
 if cythonize is not None:
     ext_modules = cythonize(
         [Extension('irff._reaxff_core', ['irff/_reaxff_core.pyx'],
+                   include_dirs=[numpy.get_include()]),
+         Extension('irff._ad_core', ['irff/_ad_core.pyx'],
                    include_dirs=[numpy.get_include()])],
         compiler_directives={'language_level': 3},
         quiet=True,
@@ -57,7 +59,7 @@ setup(name="irff",
       license="LGPL",
       install_requires=install_requires,
       packages= find_packages(),
-      package_data={'': ['*.gen','*.json','.pyx']},
+      package_data={'': ['*.gen','*.json','*.pyx']},
       ext_modules=ext_modules,
       )
 

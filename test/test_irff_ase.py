@@ -142,3 +142,56 @@ def test_gulp_lib_energy_terms(atoms):
 
     a.calc = ir
     assert np.max(np.abs(a.get_forces() - fg)) < 1e-4
+
+
+def test_cython_ad_matches_python_fallback():
+    """The Cython AD core reproduces the pure-python tape on every op."""
+    from irff import _ad_py as P
+    from irff import _ad as A
+
+    if A.Tape.__module__ == P.__name__:
+        pytest.skip('Cython AD extension not built')
+
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=(4, 3)) + 2.0
+
+    def build(M):
+        t = M.Tape()
+        v = t.variable(x.copy())
+        o = (M.exp(v) + M.log(M.abs(v) + 1) + M.sqrt(v * v + 1) +
+             M.square(v) + M.sin(v) + M.cos(v) + M.tanh(v) +
+             M.acos(M.clip(v / 10, -1, 1)) + M.ceil(v) + M.relu(v))
+        o = o + M.where(v.value > 0, v * 2, v / 2)
+        o = o + M.power(v * v + 1, 1.5) + M.transpose(v.T)
+        o = o + M.expand(M.sum(v, axis=0), 0)
+        o = o + M.prod(M.abs(v) + 1, axis=0) * 0
+        o = o + M.squeeze(M.expand(v, 0), axis=0)
+        o = o + M.stack([v, v, v], axis=0)[0]
+        o = o + M.inv(np.eye(3))[0, 0] * v + v[0:2].sum() * 0 + v
+        o = o + M.matmul(M.expand(v, 0), np.eye(3)[None, :, :])[:, 0, :]
+        E = M.sum(o)
+        E.backward()
+        return float(E.value), v.grad.copy()
+
+    e_cy, g_cy = build(A)
+    e_py, g_py = build(P)
+    assert abs(e_cy - e_py) < 1e-12
+    assert np.allclose(g_cy, g_py, atol=1e-12)
+
+
+def test_cython_neighbors_match_python():
+    """Optimised Cython neighbour lists reproduce neighbors.get_neighbors."""
+    from irff.irff import build_neighbors
+    from irff.neighbors import get_neighbors
+
+    a = read(TRAJ)
+    ir = IRFF(libfile=FFIELD, nn=True, CalStress=False)
+    ir._setup_engine(a)
+    prep = ir._prepare(a)
+    rc = np.asarray(ir._engine.r_cuta, dtype=np.float64)
+    syms = ir._engine.atom_name
+    angs, tors, hbs = build_neighbors(syms, rc, prep['r'])
+    a_py, t_py, h_py = get_neighbors(len(syms), syms, rc, prep['r'])
+    assert np.array_equal(angs, np.asarray(a_py, dtype=np.int32).reshape(-1, 3))
+    assert np.array_equal(tors, np.asarray(t_py, dtype=np.int32).reshape(-1, 4))
+    assert np.array_equal(hbs, np.asarray(h_py, dtype=np.int32).reshape(-1, 3))

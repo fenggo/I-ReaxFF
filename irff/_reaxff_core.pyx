@@ -77,6 +77,11 @@ def build_neighbors(list symbols, double[:, ::1] rcuta, double[:, ::1] r):
     cdef list hbs = []
     cdef list tab
     cdef object sj
+    # C-level sets of encoded index tuples replace the O(n) Python list
+    # membership tests in neighbors.get_neighbors (the former hot spot).
+    cdef set seen_ang = set()
+    cdef set seen_tor = set()
+    cdef Py_ssize_t key_rev
 
     for i in range(n):
         tab = []
@@ -90,12 +95,16 @@ def build_neighbors(list symbols, double[:, ::1] rcuta, double[:, ::1] r):
             if symbols[j] != 'H':
                 for k in table[j]:
                     if i != k:
-                        if not [k, j, i] in angs:
+                        key_rev = (k * n + j) * n + i
+                        if key_rev not in seen_ang:
+                            seen_ang.add((i * n + j) * n + k)
                             angs.append([i, j, k])
                         if symbols[k] != 'H':
                             for l in table[k]:
                                 if l != j and l != i:
-                                    if not [l, k, j, i] in tors:
+                                    key_rev = ((l * n + k) * n + j) * n + i
+                                    if key_rev not in seen_tor:
+                                        seen_tor.add(((i * n + j) * n + k) * n + l)
                                         tors.append([i, j, k, l])
     for i in range(n):
         for j in table[i]:
