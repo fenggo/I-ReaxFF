@@ -263,6 +263,128 @@ cdef inline double _qtap(double r, double rmax) noexcept:
     return (((q8 * r_ + q7) * r_ + q6) * r_ + q5) * r_ * r_ * r_ * r_ + fr
 
 
+def qeq_from_pairs(double[::1] chi, double[::1] gamma, double[::1] mu,
+                   double[:, :, ::1] vr, double[:, ::1] cell,
+                   int[::1] pi, int[::1] pj, int[::1] pg,
+                   double[:, ::1] imgs, double rcutoff=10.0,
+                   int itmax=100, double tol=1.0e-10):
+    """Solve QEQ with a Coulomb matrix built from the *same* pair list the
+    energy uses (``long_range_pairs``), guaranteeing that the QEQ solution is
+    stationary w.r.t. charge for the energy's Coulomb term.
+
+    ``vr[i,j]`` is the minimum-image displacement i->j; ``pi/pj/pg`` select
+    energy pairs and their image index; ``imgs[g]`` is the image shift.  For
+    each pair, J is accumulated symmetrically into D (self-pairs receive 2J,
+    the correct second derivative of J*q_i^2).
+    """
+    cdef int n = vr.shape[0]
+    cdef cnp.ndarray[cnp.float64_t, ndim=1] z = np.zeros(n + 1, dtype=np.float64)
+    cdef cnp.ndarray[cnp.float64_t, ndim=1] q = np.zeros(n + 1, dtype=np.float64)
+    cdef cnp.ndarray[cnp.float64_t, ndim=2] D = np.zeros((n, n), dtype=np.float64)
+    cdef cnp.ndarray[cnp.float64_t, ndim=1] Deye = np.zeros(n, dtype=np.float64)
+    cdef cnp.ndarray[cnp.float64_t, ndim=1] rvec = np.zeros(n + 1, dtype=np.float64)
+    cdef cnp.ndarray[cnp.float64_t, ndim=1] rpre = np.zeros(n + 1, dtype=np.float64)
+    cdef cnp.ndarray[cnp.float64_t, ndim=1] pk = np.zeros(n + 1, dtype=np.float64)
+    cdef cnp.ndarray[cnp.float64_t, ndim=1] pk_pre = np.zeros(n + 1, dtype=np.float64)
+    cdef cnp.ndarray[cnp.float64_t, ndim=1] sp = np.zeros(n + 1, dtype=np.float64)
+    cdef cnp.ndarray[cnp.float64_t, ndim=1] sp_pre = np.zeros(n + 1, dtype=np.float64)
+    cdef cnp.ndarray[cnp.float64_t, ndim=1] Dsp = np.zeros(n + 1, dtype=np.float64)
+    cdef cnp.ndarray[cnp.float64_t, ndim=1] Dsp_pre = np.zeros(n + 1, dtype=np.float64)
+    cdef double[:, ::1] Dv = D
+    cdef double[:, ::1] g2_arr = 1.0 / np.asarray(np.sqrt(np.outer(gamma, gamma))) ** 3
+    cdef double bx, by, bz, dx, dy, dz, rij, tp, g2, jij
+    cdef int k, i, j, it
+    cdef double bk, bk_old, ak, akd, tmp, bnrm, err
+
+    for i in range(n):
+        z[i] = -chi[i]
+
+    # D from the energy pair list (identical distances/taper/g2 as Ecoul)
+    for k in range(len(pi)):
+        i, j = pi[k], pj[k]
+        bx = imgs[pg[k], 0] * cell[0, 0] + imgs[pg[k], 1] * cell[1, 0] + imgs[pg[k], 2] * cell[2, 0]
+        by = imgs[pg[k], 0] * cell[0, 1] + imgs[pg[k], 1] * cell[1, 1] + imgs[pg[k], 2] * cell[2, 1]
+        bz = imgs[pg[k], 0] * cell[0, 2] + imgs[pg[k], 1] * cell[1, 2] + imgs[pg[k], 2] * cell[2, 2]
+        dx, dy, dz = vr[i, j, 0] + bx, vr[i, j, 1] + by, vr[i, j, 2] + bz
+        rij = c_sqrt(dx * dx + dy * dy + dz * dz)
+        if rij < 1e-9:
+            continue
+        tp = _qtap(rij, rcutoff)
+        g2 = g2_arr[i, j]
+        jij = tp / cbrt(rij * rij * rij + g2) * ANGSTOEV
+        Dv[i, j] += jij
+        Dv[j, i] += jij               # self-pairs get 2*jij
+
+    for i in range(n):
+        tmp = D[i, i] + 2.0 * mu[i]
+        Deye[i] = tmp
+        D[i, i] = tmp
+
+    for i in range(n + 1):
+        rvec[i] = z[i]
+        rpre[i] = z[i]
+    for i in range(n):
+        pk[i] = rvec[i] / Deye[i]
+    pk[n] = rvec[n]
+    for i in range(n + 1):
+        pk_pre[i] = pk[i]
+    bnrm = 0.0
+    for i in range(n):
+        bnrm += z[i] * z[i]
+
+    bk_old = 0.0
+    for it in range(itmax):
+        bk = 0.0
+        for i in range(n + 1):
+            bk += pk[i] * rpre[i]
+        if it == 0:
+            for i in range(n + 1):
+                sp[i] = pk[i]
+                sp_pre[i] = pk_pre[i]
+        else:
+            tmp = bk / bk_old
+            for i in range(n + 1):
+                sp[i] = tmp * sp[i] + pk[i]
+                sp_pre[i] = tmp * sp_pre[i] + pk_pre[i]
+        bk_old = bk
+        for i in range(n):
+            Dsp[i] = sp[n]
+            for j in range(n):
+                Dsp[i] += D[i, j] * sp[j]
+        Dsp[n] = 0.0
+        for j in range(n):
+            Dsp[n] += sp[j]
+        for i in range(n):
+            Dsp_pre[i] = sp_pre[n]
+            for j in range(n):
+                Dsp_pre[i] += D[i, j] * sp_pre[j]
+        Dsp_pre[n] = 0.0
+        for j in range(n):
+            Dsp_pre[n] += sp_pre[j]
+        akd = 0.0
+        for i in range(n + 1):
+            akd += Dsp[i] * sp_pre[i]
+        ak = bk / akd
+        for i in range(n + 1):
+            q[i] += ak * sp[i]
+            rvec[i] -= ak * Dsp[i]
+            rpre[i] -= ak * Dsp_pre[i]
+        for i in range(n):
+            pk[i] = rvec[i] / Deye[i]
+        pk[n] = rvec[n]
+        for i in range(n):
+            pk_pre[i] = rpre[i] / Deye[i]
+        pk_pre[n] = rpre[n]
+        err = 0.0
+        for i in range(n + 1):
+            err += rvec[i] * rvec[i]
+        err = c_sqrt(err) / bnrm if bnrm > 0 else c_sqrt(err)
+        if err < tol:
+            break
+
+    return np.asarray(q[:n], dtype=np.float64).copy()
+
+
 def qeq_charges(double[::1] chi, double[::1] gamma, double[::1] mu,
                 double[:, ::1] positions, double[:, ::1] cell,
                 double rcutoff=10.0, int itmax=100, double tol=1.0e-8):

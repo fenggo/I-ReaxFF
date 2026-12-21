@@ -30,7 +30,7 @@ except ImportError:
 
 try:
     from ._reaxff_core import (pair_vectors, build_neighbors, qeq_charges,
-                               long_range_pairs, bond_order_pairs)
+                               qeq_from_pairs, long_range_pairs, bond_order_pairs)
     _HAS_CYTHON = True
 except ImportError:  # pragma: no cover - fallback on pure-python installs
     _HAS_CYTHON = False
@@ -65,6 +65,31 @@ except ImportError:  # pragma: no cover - fallback on pure-python installs
         qe = qeq(p=p, atoms=atoms, rcutoff=rcutoff, itmax=itmax, tol=tol)
         qe.calc(cell, positions)
         return qe.q[:-1]
+
+    def qeq_from_pairs(chi, gamma, mu, vr, cell, pi, pj, pg, imgs,
+                       rcutoff=10.0, itmax=200, tol=1.0e-10):
+        """Numpy fallback: QEQ with a D matrix built from the energy pair list."""
+        n = len(chi)
+        g2 = 1.0 / np.outer(gamma, gamma) ** 3
+        shift = imgs[pg] @ cell
+        dx = vr[pi, pj] + shift
+        rij = np.linalg.norm(dx, axis=1)
+        rd = 1.0 / rcutoff ** 7
+        x = np.where(rij < rcutoff, rij, 0.0)
+        f = np.where(rij < rcutoff, 1.0, 0.0)
+        tp = (((20 * rd * x - 70 * rd * rcutoff) * x + 84 * rd * rcutoff ** 2) * x
+              - 35 * rd * rcutoff ** 3) * x ** 4 + f
+        jij = 14.39975840 * tp / (rij ** 3 + g2[pi, pj]) ** (1.0 / 3.0)
+        D = np.zeros((n, n), dtype=np.float64)
+        np.add.at(D, (pi, pj), jij)
+        np.add.at(D, (pj, pi), jij)
+        D[np.diag_indices(n)] += 2.0 * mu
+        A = np.zeros((n + 1, n + 1), dtype=np.float64)
+        A[:n, :n] = D
+        A[:n, n] = 1.0
+        A[n, :n] = 1.0
+        b = np.concatenate([-chi, [0.0]])
+        return np.linalg.solve(A, b)[:n]
 
     def long_range_pairs(positions, cell, rcell, img, rcutoff, rmin=1.0e-7):
         """Numpy fallback for the sparse vdW/Coulomb pair list."""
@@ -336,13 +361,23 @@ class IRFF(Calculator):
                                           np.asarray(engine.r_cuta, dtype=np.float64),
                                           r)
 
-        # QEQ charges (held fixed in the gradient, as in GULP)
+        # sparse vdW/Coulomb pair list (27 periodic images, cutoff r <= vdwcut)
+        imgs = np.array([(i, j, k) for i in range(-1, 2)
+                         for j in range(-1, 2) for k in range(-1, 2)],
+                        dtype=np.float64)
+        pairs = long_range_pairs(positions, cell, rcell, imgs, self.vdwcut)
+
+        # QEQ charges (held fixed in the gradient, as in GULP).  Build the
+        # Coulomb matrix from the SAME pair list as the energy's Ecoul term so
+        # the QEQ solution is stationary w.r.t. charge for the energy — the
+        # fixed-charge gradient then matches the re-solved-QEQ energy.
         p = engine.p
         chi = np.array([p['chi_' + s] for s in engine.atom_name], dtype=np.float64)
         gamma = np.array([p['gamma_' + s] for s in engine.atom_name], dtype=np.float64)
         mu = np.array([p['mu_' + s] for s in engine.atom_name], dtype=np.float64)
-        q = qeq_charges(chi, gamma, mu, positions, cell,
-                        rcutoff=10.0, itmax=100, tol=1.0e-8)
+        pi, pj, pg = pairs
+        q = qeq_from_pairs(chi, gamma, mu, vr, cell, pi, pj, pg, imgs,
+                           rcutoff=self.vdwcut, itmax=200, tol=1.0e-10)
         qij = np.outer(q, q) * 14.39975840
 
         # angle / torsion / hydrogen-bond parameter arrays.  These depend only
@@ -373,11 +408,6 @@ class IRFF(Calculator):
             self._param_cache[key] = cached
         P.update(cached)
 
-        # sparse vdW/Coulomb pair list (27 periodic images, cutoff r <= vdwcut)
-        imgs = np.array([(i, j, k) for i in range(-1, 2)
-                         for j in range(-1, 2) for k in range(-1, 2)],
-                        dtype=np.float64)
-        pairs = long_range_pairs(positions, cell, rcell, imgs, self.vdwcut)
         bo_pairs = bond_order_pairs(positions, cell, rcell,
                                     np.asarray(engine.rcbo, dtype=np.float64))
 
