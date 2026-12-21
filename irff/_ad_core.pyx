@@ -62,9 +62,6 @@ cdef class _Op:
 
 cdef class Tape:
     """A record of operations for one forward evaluation."""
-    cdef public list ops
-    cdef public list pool      # all Vars created on this tape, indexed by vid
-
     def __init__(self):
         self.ops = []
         self.pool = []
@@ -88,11 +85,6 @@ cdef class Tape:
 
 cdef class Var:
     """A value on a :class:`Tape` that can accumulate a gradient."""
-    cdef public cnp.ndarray value
-    cdef public cnp.ndarray grad
-    cdef public Tape tape
-    cdef public bint is_const
-    cdef public int vid
     # Make numpy delegate reflected operators (ndarray * Var) to us instead of
     # coercing Var through __array__ and silently dropping the gradient tape.
     __array_priority__ = 1000
@@ -322,23 +314,23 @@ cdef Var _bin(object a, object b, int code):
     return out
 
 
-def add(a, b):
+cpdef add(a, b):
     return _bin(a, b, OP_ADD)
 
 
-def sub(a, b):
+cpdef sub(a, b):
     return _bin(a, b, OP_SUB)
 
 
-def mul(a, b):
+cpdef mul(a, b):
     return _bin(a, b, OP_MUL)
 
 
-def div(a, b):
+cpdef div(a, b):
     return _bin(a, b, OP_DIV)
 
 
-def power(a, b):
+cpdef power(a, b):
     return _bin(a, b, OP_POW)
 
 
@@ -353,65 +345,65 @@ cdef Var _un(object x, int code, object data=None):
     return out
 
 
-def exp(x):
+cpdef exp(x):
     return _un(x, OP_EXP)
 
 
-def log(x):
+cpdef log(x):
     return _un(x, OP_LOG)
 
 
-def sqrt(x):
+cpdef sqrt(x):
     return _un(x, OP_SQRT)
 
 
-def abs_(x):
+cpdef abs_(x):
     return _un(x, OP_ABS)
 
 
 abs = abs_
 
 
-def square(x):
+cpdef square(x):
     return _un(x, OP_SQUARE)
 
 
-def sin(x):
+cpdef sin(x):
     return _un(x, OP_SIN)
 
 
-def cos(x):
+cpdef cos(x):
     return _un(x, OP_COS)
 
 
-def tanh(x):
+cpdef tanh(x):
     return _un(x, OP_TANH)
 
 
-def acos(x):
+cpdef acos(x):
     """arccos with a clamped argument to avoid NaN from round-off."""
     cdef object clipped = np.clip(_as_var(x, None).value, -1.0, 1.0)
     return _un(x, OP_ACOS, clipped)
 
 
-def ceil(x):
+cpdef ceil(x):
     """Piecewise-constant ceiling; gradient is zero almost everywhere."""
     return _un(x, OP_CEIL)
 
 
-def sigmoid(x):
+cpdef sigmoid(x):
     return 1.0 / (1.0 + exp(-x))
 
 
-def relu(x):
+cpdef relu(x):
     return _un(x, OP_RELU)
 
 
-def clip(x, low, high):
+cpdef clip(x, low, high):
     return _un(x, OP_CLIP, (low, high))
 
 
-def where(cond, x, y):
+cpdef where(cond, x, y):
     """Element-wise select; ``cond`` is a plain boolean array."""
     cdef Tape tape = _tape_of(x, y)
     cdef cnp.ndarray c = np.asarray(cond, dtype=bool)
@@ -431,7 +423,7 @@ cdef object _axis_data(object axis, bint keepdims):
     return (axis, keepdims)
 
 
-def sum_(x, axis=None, keepdims=False):
+cpdef sum_(x, axis=None, keepdims=False):
     cdef Tape tape = x.tape if isinstance(x, Var) else None
     cdef Var xv = _as_var(x, tape)
     cdef Var out
@@ -443,7 +435,7 @@ def sum_(x, axis=None, keepdims=False):
     return out
 
 
-def prod(x, axis=None, keepdims=False):
+cpdef prod(x, axis=None, keepdims=False):
     cdef Tape tape = x.tape if isinstance(x, Var) else None
     cdef Var xv = _as_var(x, tape)
     cdef Var out
@@ -467,7 +459,7 @@ cdef object _reduce_grad(Var xv, Var out, object data):
                            (<object>xv.value).shape)
 
 
-def expand(x, axis):
+cpdef expand(x, axis):
     """Insert a length-1 axis; backward squeezes the adjoint."""
     cdef Tape tape = x.tape if isinstance(x, Var) else None
     cdef Var xv = _as_var(x, tape)
@@ -479,7 +471,7 @@ def expand(x, axis):
     return out
 
 
-def squeeze(x, axis=None):
+cpdef squeeze(x, axis=None):
     """Remove length-1 axes; backward restores them."""
     cdef Tape tape = x.tape if isinstance(x, Var) else None
     cdef Var xv = _as_var(x, tape)
@@ -492,7 +484,7 @@ def squeeze(x, axis=None):
     return out
 
 
-def inv(x):
+cpdef inv(x):
     """Matrix inverse with analytic backward: dA = -A^-T g A^-T."""
     cdef Tape tape = x.tape if isinstance(x, Var) else None
     cdef Var xv = _as_var(x, tape)
@@ -504,7 +496,7 @@ def inv(x):
     return out
 
 
-def transpose(x, axes=None):
+cpdef transpose(x, axes=None):
     cdef Tape tape = x.tape if isinstance(x, Var) else None
     cdef Var xv = _as_var(x, tape)
     cdef Var out
@@ -516,7 +508,7 @@ def transpose(x, axes=None):
     return out
 
 
-def matmul(a, b):
+cpdef matmul(a, b):
     cdef Tape tape = _tape_of(a, b)
     cdef Var av = _as_var(a, tape), bv = _as_var(b, tape)
     cdef Var out
@@ -530,7 +522,7 @@ def matmul(a, b):
     return out
 
 
-def stack(values, axis=0):
+cpdef stack(values, axis=0):
     """Stack Vars into a new Var (used by the NN message-passing path)."""
     cdef Tape tape
     cdef list vars_ = []
@@ -731,7 +723,7 @@ cdef object _pow_grad_a(cnp.ndarray g, cnp.ndarray a, object b):
     return np.where(valid, ga, 0.0)
 
 
-def scatter(x, idx, n):
+cpdef scatter(x, idx, n):
     """Scatter edge values onto atoms: ``out[a] = sum(x[e] for idx[e]==a)``."""
     cdef Tape tape = x.tape if isinstance(x, Var) else None
     cdef Var xv = _as_var(x, tape)
@@ -747,7 +739,7 @@ def scatter(x, idx, n):
     return out
 
 
-def pgather(x, idx):
+cpdef pgather(x, idx):
     """Gather edges by index, returning 0 where ``idx == -1``."""
     cdef Tape tape = x.tape if isinstance(x, Var) else None
     cdef Var xv = _as_var(x, tape)

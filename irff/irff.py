@@ -29,6 +29,12 @@ except ImportError:
     from .neighbors import get_pangle, get_ptorsion, get_phb
 
 try:
+    from ._energy_core import energy as _energy_cython
+    _HAS_CYTHON_ENERGY = True
+except ImportError:
+    _HAS_CYTHON_ENERGY = False
+
+try:
     from ._reaxff_core import (pair_vectors, build_neighbors, qeq_charges,
                                qeq_from_pairs, long_range_pairs, bond_order_pairs)
     _HAS_CYTHON = True
@@ -584,6 +590,8 @@ class IRFF(Calculator):
         cell is obtained by :func:`_ad.inv`.  This makes the energy derivative
         w.r.t. strain analytic, including periodic-image shift contributions.
         """
+        if _HAS_CYTHON_ENERGY:
+            return _energy_cython(self, pos_var, prep, return_components, cell_var)
         P = prep['P']
         p = self._engine.p
         if cell_var is None:

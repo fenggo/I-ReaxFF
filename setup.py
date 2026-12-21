@@ -43,6 +43,8 @@ if cythonize is not None:
         [Extension('irff._reaxff_core', ['irff/_reaxff_core.pyx'],
                    include_dirs=[numpy.get_include()]),
          Extension('irff._ad_core', ['irff/_ad_core.pyx'],
+                   include_dirs=[numpy.get_include()]),
+         Extension('irff._energy_core', ['irff/_energy_core.pyx'],
                    include_dirs=[numpy.get_include()])],
         compiler_directives={'language_level': 3},
         quiet=True,

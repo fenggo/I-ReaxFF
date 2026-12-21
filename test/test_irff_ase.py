@@ -310,3 +310,36 @@ def test_mixed_species_weight_tables():
         mine = mine[si] if key.startswith('fm') else mine[si, sj]
         theirs = np.moveaxis(np.asarray(dense.m[key])[:, bi, bj], 0, 1)
         assert np.max(np.abs(mine - theirs)) < 1e-6, key
+
+
+def test_cython_energy_matches_python():
+    """Cython _energy port matches the Python implementation exactly."""
+    from irff import _ad as A
+    from irff.irff import _energy_cython, _HAS_CYTHON_ENERGY
+    assert _HAS_CYTHON_ENERGY, 'Cython energy extension not built'
+
+    a = read(TRAJ)
+    ir = IRFF(libfile=FFIELD, nn=True, CalStress=True)
+    ir._setup_engine(a)
+    prep = ir._prepare(a)
+    tape = A.Tape()
+    pv = tape.variable(prep['positions'])
+    cv = A.Tape().variable(np.asarray(a.get_cell()))
+    # get both results via the dispatcher and the explicit Python reference
+    cy = _energy_cython(ir, pv, prep, return_components=True, cell_var=cv)
+    # build a second tape for the Python path (tape state is exhausted only on backward)
+    tape2 = A.Tape()
+    pv2 = tape2.variable(prep['positions'])
+    cv2 = A.Tape().variable(np.asarray(a.get_cell()))
+    prev = _HAS_CYTHON_ENERGY
+    import irff.irff as mod
+    mod._HAS_CYTHON_ENERGY = False
+    try:
+        py = IRFF._energy(ir, pv2, prep, return_components=True, cell_var=cv2)
+    finally:
+        mod._HAS_CYTHON_ENERGY = prev
+    assert set(cy) == set(py)
+    for k in cy:
+        x, y = cy[k].value if hasattr(cy[k], 'value') else cy[k], \
+               py[k].value if hasattr(py[k], 'value') else py[k]
+        assert np.allclose(x, y, rtol=1e-10, atol=1e-10), (k, x, y)
