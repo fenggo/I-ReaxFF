@@ -195,3 +195,57 @@ def test_cython_neighbors_match_python():
     assert np.array_equal(angs, np.asarray(a_py, dtype=np.int32).reshape(-1, 3))
     assert np.array_equal(tors, np.asarray(t_py, dtype=np.int32).reshape(-1, 4))
     assert np.array_equal(hbs, np.asarray(h_py, dtype=np.int32).reshape(-1, 3))
+
+
+def test_sparse_long_range_pair_list(atoms):
+    """Cython pair list agrees with the numpy fallback and the dense mask."""
+    import irff.irff as M
+    from irff.irff import long_range_pairs
+
+    a = atoms.copy()
+    ir = IRFF(libfile=FFIELD, nn=True, CalStress=False)
+    ir._setup_engine(a)
+    prep = ir._prepare(a)
+    pi, pj, pg = prep['pairs']
+    n = len(a)
+
+    # triangular double-counting rule
+    assert np.all((pi <= pj)[pg < 13])
+    assert np.all((pi < pj)[pg >= 13])
+    assert np.all((pg >= 0) & (pg < 27))
+
+    # every listed pair is inside the cutoff at its image shift
+    img = prep['imgs']
+    shift = img[pg] @ prep['cell']
+    dv = prep['positions'][pj] - prep['positions'][pi]
+    vf = np.dot(dv, prep['rcell'])
+    vf = np.where(vf - 0.5 > 0, vf - 1.0, vf)
+    vf = np.where(vf + 0.5 < 0, vf + 1.0, vf)
+    rr = np.linalg.norm(np.dot(vf, prep['cell']) + shift, axis=1)
+    assert np.all(rr > 1e-7)
+    assert np.all(rr <= ir.vdwcut + 1e-9)
+
+    # dense enumeration must produce exactly the same pair set
+    dp, dj, dg = [], [], []
+    for g in range(27):
+        mask = np.triu(np.ones((n, n)), 0 if g < 13 else 1) > 0
+        s = img[g] @ prep['cell']
+        v = prep['positions'][None, :, :] - prep['positions'][:, None, :]
+        f = np.dot(v, prep['rcell'])
+        f = np.where(f - 0.5 > 0, f - 1.0, f)
+        f = np.where(f + 0.5 < 0, f + 1.0, f)
+        r = np.linalg.norm(np.dot(f, prep['cell']) + s, axis=2)
+        ok = mask & (r > 1e-7) & (r <= ir.vdwcut)
+        i_, j_ = np.nonzero(ok)
+        dp.append(i_.astype(np.int32))
+        dj.append(j_.astype(np.int32))
+        dg.append(np.full(len(i_), g, dtype=np.int32))
+    assert np.array_equal(pi, np.concatenate(dp))
+    assert np.array_equal(pj, np.concatenate(dj))
+    assert np.array_equal(pg, np.concatenate(dg))
+
+    if M._HAS_CYTHON:
+        ci, cj, cg = M.long_range_pairs(prep['positions'], prep['cell'],
+                                        prep['rcell'], img, ir.vdwcut)
+        assert np.array_equal(pi, ci) and np.array_equal(pj, cj)
+        assert np.array_equal(pg, cg)

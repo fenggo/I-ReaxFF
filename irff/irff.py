@@ -29,7 +29,8 @@ except ImportError:
     from .neighbors import get_pangle, get_ptorsion, get_phb
 
 try:
-    from ._reaxff_core import pair_vectors, build_neighbors, qeq_charges
+    from ._reaxff_core import (pair_vectors, build_neighbors, qeq_charges,
+                               long_range_pairs)
     _HAS_CYTHON = True
 except ImportError:  # pragma: no cover - fallback on pure-python installs
     _HAS_CYTHON = False
@@ -64,6 +65,29 @@ except ImportError:  # pragma: no cover - fallback on pure-python installs
         qe = qeq(p=p, atoms=atoms, rcutoff=rcutoff, itmax=itmax, tol=tol)
         qe.calc(cell, positions)
         return qe.q[:-1]
+
+    def long_range_pairs(positions, cell, rcell, img, rcutoff, rmin=1.0e-7):
+        """Numpy fallback for the sparse vdW/Coulomb pair list."""
+        n = len(positions)
+        pi, pj, pg = [], [], []
+        for g in range(27):
+            shift = img[g] @ cell
+            dv = positions[None, :, :] - positions[:, None, :]
+            vf = np.dot(dv, rcell)
+            vf = np.where(vf - 0.5 > 0, vf - 1.0, vf)
+            vf = np.where(vf + 0.5 < 0, vf + 1.0, vf)
+            v = np.dot(vf, cell) + shift
+            r = np.sqrt(np.sum(v * v, axis=2))
+            ok = (r > rmin) & (r <= rcutoff)
+            if g < 13:
+                ok &= np.triu(np.ones((n, n)), 0) > 0
+            else:
+                ok &= np.triu(np.ones((n, n)), 1) > 0
+            i, j = np.nonzero(ok)
+            pi.append(i.astype(np.int32))
+            pj.append(j.astype(np.int32))
+            pg.append(np.full(len(i), g, dtype=np.int32))
+        return (np.concatenate(pi), np.concatenate(pj), np.concatenate(pg))
 
 
 # ---------------------------------------------------------------------------
@@ -215,9 +239,15 @@ class IRFF(Calculator):
             self._param_cache[key] = cached
         P.update(cached)
 
+        # sparse vdW/Coulomb pair list (27 periodic images, cutoff r <= vdwcut)
+        imgs = np.array([(i, j, k) for i in range(-1, 2)
+                         for j in range(-1, 2) for k in range(-1, 2)],
+                        dtype=np.float64)
+        pairs = long_range_pairs(positions, cell, rcell, imgs, self.vdwcut)
+
         return dict(cell=cell, rcell=rcell, positions=positions,
                     vr=vr, r=r, angs=angs, tors=tors, hbs=hbs,
-                    q=q, qij=qij, P=P)
+                    q=q, qij=qij, P=P, imgs=imgs, pairs=pairs)
 
     # -- neural-network helpers (ReaxFF-nn extension) -----------------------
     def _f_nn(self, pre, x_list, layer):
@@ -523,44 +553,89 @@ class IRFF(Calculator):
                                 rij=rij, rjk=rjk, rjl=rjl, ril=ril, rik=rik)
 
         # -- van der Waals and Coulomb --------------------------------------
-        # All 27 periodic images are handled in ONE vectorised batch of shape
-        # (27, n, n) instead of a Python loop with ~400 tape entries.  GULP
-        # walks a spatial-decomposition neighbour list instead; for the dense
-        # NxN representation the batched form is both simpler and faster.
+        # Sparse pair list (GULP-style): only cutoff pairs of the 27 images are
+        # evaluated, on (m,) arrays rather than a dense (27, n, n) batch.  The
+        # pair list already applies the triangular double-counting rule, so no
+        # fv mask is needed.  Each chunk uses its OWN tape, backward-ed and
+        # discarded immediately, so peak memory is O(chunk) and the gradients
+        # are accumulated into the shared position/cell adjoints.  Energies
+        # become constants on the main tape, which already has their derivative.
         qij = prep['qij']
-        d1 = np.triu(np.ones((n, n)), 0)
-        d2 = np.triu(np.ones((n, n)), 1)
-        fv_mask = np.empty((27, n, n), dtype=np.float64)
-        fv_mask[:13] = d1
-        fv_mask[13:] = d2
-        # Integer image coefficients @ cell, kept differentiable so the
-        # periodic-image shifts still contribute to the analytic stress.
-        img = np.array([(i, j, k) for i in range(-1, 2)
-                        for j in range(-1, 2) for k in range(-1, 2)],
-                       dtype=np.float64)
-        shifts = A.expand(A.expand(A.matmul(img, cell), 1), 2)
-        gm3 = A.power(1.0 / P['gamma'], 3.0)
+        pi, pj, pg = prep['pairs']
+        imgs = prep['imgs']
+        m = len(pi)
+        # cap the number of pairs per tape to bound retained intermediates
+        chunk = 400_000
+        Evdw = Ecoul = 0.0
 
-        vr_ = A.expand(vr, 0) + shifts
-        rr_ = A.sqrt(A.sum(vr_ * vr_, axis=3) + self.safety)
-        fv = A.where(np.logical_and(rr_.value > 0.0000001,
-                                    rr_.value <= self.vdwcut), 1.0, 0.0) * fv_mask
-        # GULP/irff_np evaluate the vdW tapering at the *shifted* distance
-        rr = A.power(rr_, P['vdw1']) + A.power(1.0 / P['gammaw'], P['vdw1'])
-        f_13 = A.power(rr, 1.0 / P['vdw1'])
-        tpc = (1.0 - 35.0 / self.vdwcut ** 4 * rr_ ** 4 +
-               84.0 / self.vdwcut ** 5 * rr_ ** 5 -
-               70.0 / self.vdwcut ** 6 * rr_ ** 6 +
-               20.0 / self.vdwcut ** 7 * rr_ ** 7)
-        if getattr(self._engine, 'vdwnn', False) and self._engine.VdwFunction == 1:
-            tpv = self._f_nn('fv', [rr_], self._engine.vdw_layer[1])
-        else:
-            tpv = tpc
-        expvdw1 = A.exp(0.5 * P['alfa'] * (1.0 - f_13 / (2.0 * P['rvdw'])))
-        expvdw2 = expvdw1 * expvdw1
-        Evdw = A.sum(fv * tpv * P['Devdw'] * (expvdw2 - 2.0 * expvdw1))
-        rth = A.power(rr_ ** 3 + gm3, 1.0 / 3.0)
-        Ecoul = A.sum(fv * tpc * qij / rth)
+        for start in range(0, m, chunk):
+            stop = min(start + chunk, m)
+            ii, jj = pi[start:stop], pj[start:stop]
+            coeff = imgs[pg[start:stop]]
+            # per-pair parameter values gathered from the dense NxN tables
+            # (a few global parameters, e.g. vdw1, may be plain scalars)
+            def gather(key):
+                v = P[key]
+                return v[ii, jj] if isinstance(v, np.ndarray) else v
+            vdw1 = gather('vdw1')
+            gammaw = gather('gammaw')
+            alfa = gather('alfa')
+            rvdw = gather('rvdw')
+            Devdw = gather('Devdw')
+            gm3 = (1.0 / gather('gamma')) ** 3
+            qq = qij[ii, jj]
+
+            sub = A.Tape()
+            pv = sub.variable(np.asarray(pos_var.value))
+            if cell_var is None:
+                cv = np.asarray(prep['cell'])
+                rcv = prep['rcell']
+            else:
+                cv = sub.variable(np.asarray(cell_var.value))
+                rcv = A.inv(cv)
+
+            # minimum-image pair vectors, built directly from gathers
+            dv = pv[jj] - pv[ii]
+            vrf = A.matmul(dv, rcv)
+            vrf = A.where(vrf.value - 0.5 > 0, vrf - 1.0, vrf)
+            vrf = A.where(vrf.value + 0.5 < 0, vrf + 1.0, vrf)
+            vrp = A.matmul(vrf, cv)
+            # integer image coefficients @ cell, kept differentiable so the
+            # periodic-image shifts still contribute to the analytic stress
+            vr_ = vrp + A.matmul(coeff, cv)
+            rr_ = A.sqrt(A.sum(vr_ * vr_, axis=1) + self.safety)
+            fv = A.where(np.logical_and(rr_.value > 0.0000001,
+                                        rr_.value <= self.vdwcut), 1.0, 0.0)
+            # GULP/irff_np evaluate the vdW tapering at the *shifted* distance
+            rr = A.power(rr_, vdw1) + A.power(1.0 / gammaw, vdw1)
+            f_13 = A.power(rr, 1.0 / vdw1)
+            tpc = (1.0 - 35.0 / self.vdwcut ** 4 * rr_ ** 4 +
+                   84.0 / self.vdwcut ** 5 * rr_ ** 5 -
+                   70.0 / self.vdwcut ** 6 * rr_ ** 6 +
+                   20.0 / self.vdwcut ** 7 * rr_ ** 7)
+            if (getattr(self._engine, 'vdwnn', False)
+                    and self._engine.VdwFunction == 1):
+                tpv = self._f_nn('fv', [rr_], self._engine.vdw_layer[1])
+            else:
+                tpv = tpc
+            expvdw1 = A.exp(0.5 * alfa * (1.0 - f_13 / (2.0 * rvdw)))
+            expvdw2 = expvdw1 * expvdw1
+            evdw = A.sum(fv * tpv * Devdw * (expvdw2 - 2.0 * expvdw1))
+            rth = A.power(rr_ ** 3 + gm3, 1.0 / 3.0)
+            ecoul = A.sum(fv * tpc * qq / rth)
+
+            (evdw + ecoul).backward()
+            np.add(pos_var.grad, pv.grad, out=pos_var.grad)
+            if cell_var is not None:
+                np.add(cell_var.grad, cv.grad, out=cell_var.grad)
+            Evdw += float(evdw.value)
+            Ecoul += float(ecoul.value)
+            # Tape -> pool -> Var -> Tape is a reference cycle that Cython's
+            # cdef classes cannot collect automatically; clear the containers
+            # explicitly so the large intermediates are freed right away.
+            sub.pool.clear()
+            sub.ops.clear()
+            del sub, pv, cv, dv, vrf, vrp, vr_, rr_, fv, tpc, evdw, ecoul
 
         # -- hydrogen bond ---------------------------------------------------
         hbs = prep['hbs']

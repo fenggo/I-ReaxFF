@@ -120,6 +120,72 @@ def build_neighbors(list symbols, double[:, ::1] rcuta, double[:, ::1] r):
 
 
 # ---------------------------------------------------------------------------
+# long-range (vdW / Coulomb) pair list
+# ---------------------------------------------------------------------------
+def long_range_pairs(double[:, ::1] positions, double[:, ::1] cell,
+                     double[:, ::1] rcell, double[:, ::1] img,
+                     double rcutoff, double rmin=1.0e-7):
+    """Return ``(pi, pj, pg)`` int32 arrays of the vdW/Coulomb pair list.
+
+    This is the sparse equivalent of the dense ``(27, n, n)`` image batch and
+    mirrors GULP's spatial-decomposition neighbour walk: only pairs whose
+    shifted minimum-image distance lies in ``(rmin, rcutoff]`` are kept.  The
+    triangular rule (``i <= j`` for the first 13 images, ``i < j`` for the
+    rest) avoids double counting the same physical pair under ``s``/``-s``.
+
+    ``img`` is the (27, 3) array of integer image coefficients.
+    """
+    cdef int n = positions.shape[0]
+    cdef int g, i, j
+    cdef double bx, by, bz, dx, dy, dz, fx, fy, fz, vx, vy, vz, r
+    cdef list PI = [], PJ = [], PG = []
+
+    for g in range(27):
+        bx = img[g, 0] * cell[0, 0] + img[g, 1] * cell[1, 0] + img[g, 2] * cell[2, 0]
+        by = img[g, 0] * cell[0, 1] + img[g, 1] * cell[1, 1] + img[g, 2] * cell[2, 1]
+        bz = img[g, 0] * cell[0, 2] + img[g, 1] * cell[1, 2] + img[g, 2] * cell[2, 2]
+        for i in range(n):
+            for j in range(n):
+                if g < 13:
+                    if j < i:
+                        continue
+                else:
+                    if j <= i:
+                        continue
+                dx = positions[j, 0] - positions[i, 0]
+                dy = positions[j, 1] - positions[i, 1]
+                dz = positions[j, 2] - positions[i, 2]
+                # fractional coordinates, then minimum-image wrap
+                fx = dx * rcell[0, 0] + dy * rcell[1, 0] + dz * rcell[2, 0]
+                fy = dx * rcell[0, 1] + dy * rcell[1, 1] + dz * rcell[2, 1]
+                fz = dx * rcell[0, 2] + dy * rcell[1, 2] + dz * rcell[2, 2]
+                if fx > 0.5:
+                    fx -= 1.0
+                elif fx < -0.5:
+                    fx += 1.0
+                if fy > 0.5:
+                    fy -= 1.0
+                elif fy < -0.5:
+                    fy += 1.0
+                if fz > 0.5:
+                    fz -= 1.0
+                elif fz < -0.5:
+                    fz += 1.0
+                vx = fx * cell[0, 0] + fy * cell[1, 0] + fz * cell[2, 0] + bx
+                vy = fx * cell[0, 1] + fy * cell[1, 1] + fz * cell[2, 1] + by
+                vz = fx * cell[0, 2] + fy * cell[1, 2] + fz * cell[2, 2] + bz
+                r = c_sqrt(vx * vx + vy * vy + vz * vz)
+                if r > rmin and r <= rcutoff:
+                    PI.append(i)
+                    PJ.append(j)
+                    PG.append(g)
+
+    return (np.asarray(PI, dtype=np.int32).reshape(-1),
+            np.asarray(PJ, dtype=np.int32).reshape(-1),
+            np.asarray(PG, dtype=np.int32).reshape(-1))
+
+
+# ---------------------------------------------------------------------------
 # charge equilibration (QEQ)
 # ---------------------------------------------------------------------------
 cdef inline double _qtap(double r, double rmax) noexcept:
