@@ -190,6 +190,7 @@ class IRFF(Calculator):
         self._engine = None
         self._engine_symbols = None
         self._param_cache = {}
+        self._param_bytes = 0
         if atoms is not None:
             self._setup_engine(atoms)
 
@@ -209,14 +210,14 @@ class IRFF(Calculator):
         try:
             engine = IRFF_NP(atoms=atoms, libfile=libfile, nn=self.nn,
                              vdwcut=self.vdwcut, hbshort=self.hbshort,
-                             hblong=self.hblong)
+                             hblong=self.hblong, dense_params=False)
         except (ValueError, KeyError):
             # An incomplete NN block in a GULP lib cannot populate IRFF_NP's
             # per-pair matrices; fall back to the standard ReaxFF path.
             if self.nn:
                 engine = IRFF_NP(atoms=atoms, libfile=libfile, nn=False,
                                  vdwcut=self.vdwcut, hbshort=self.hbshort,
-                                 hblong=self.hblong)
+                                 hblong=self.hblong, dense_params=False)
                 self.nn = False
             else:
                 raise
@@ -224,6 +225,80 @@ class IRFF(Calculator):
         self._engine = engine
         self._engine_symbols = tuple(atoms.get_chemical_symbols())
         self._param_cache = {}
+        self._param_bytes = 0
+        self._build_sparse_params(engine)
+
+        # These (n,n) scratch matrices belong to the old dense engine and are
+        # no longer needed by the sparse calculator.
+        for attr in ('d1', 'd2', 'eye'):
+            if hasattr(engine, attr):
+                delattr(engine, attr)
+
+    def _build_sparse_params(self, engine):
+        """Build species-level parameter/weight tables instead of (n,n,..).
+
+        ``IRFF_NP.set_p`` normally expands every pairwise parameter and every
+        NN weight into an ``(n, n, ...)`` array (O(N^2) memory, ~5 GB at
+        N=1728).  Here the same values are stored on the much smaller
+        ``(nspec, nspec, ...)`` grid and gathered per neighbour edge at run
+        time, which is how GULP indexes its potential tables.
+        """
+        spec = list(engine.spec)
+        nspec = len(spec)
+        index = {s: i for i, s in enumerate(spec)}
+        self._spec_idx = np.array([index[s] for s in engine.atom_name],
+                                  dtype=np.intp)
+        p = engine.p
+        bonds = engine.bonds
+        unit = 4.3364432032e-2
+        punit = ['Desi', 'Depi', 'Depp', 'lp2', 'ovun5', 'val1',
+                 'coa1', 'V1', 'V2', 'V3', 'cot1', 'pen1', 'Devdw', 'Dehb']
+        p_bond = ['Desi', 'Depi', 'Depp', 'bo5', 'bo6', 'ovun1',
+                  'be1', 'be2', 'bo3', 'bo4', 'bo1', 'bo2',
+                  'Devdw', 'rvdw', 'alfa', 'rosi', 'ropi', 'ropp',
+                  'corr13', 'ovcorr']
+
+        pair = {}
+        for key in ['boc3', 'boc4', 'boc5', 'gamma', 'gammaw']:
+            tab = np.zeros((nspec, nspec), dtype=np.float32)
+            for s, sp1 in enumerate(spec):
+                for t, sp2 in enumerate(spec):
+                    tab[s, t] = np.sqrt(p[key + '_' + sp1] * p[key + '_' + sp2],
+                                        dtype=np.float32)
+            pair[key] = tab
+        for key in p_bond:
+            u = unit if key in punit else 1.0
+            tab = np.zeros((nspec, nspec), dtype=np.float32)
+            for s, sp1 in enumerate(spec):
+                for t, sp2 in enumerate(spec):
+                    bd = sp1 + '-' + sp2
+                    if bd not in bonds:
+                        bd = sp2 + '-' + sp1
+                    tab[s, t] = p[key + '_' + bd] * u
+            pair[key] = tab
+        self._pair_tab = pair
+
+        # NN weights: 'fm*' are per-species, everything else per-species-pair.
+        raw = getattr(engine, '_raw_m', None) or {}
+        mtab = {}
+        for key, val in raw.items():
+            pre, bd = key.rsplit('_', 1)
+            kind = pre[2:]                      # 'wi','bi','wo','bo','w','b'
+            arr = np.asarray(val, dtype=np.float32)
+            if kind in ('bi', 'bo'):
+                arr = np.expand_dims(arr, axis=0)
+            elif kind == 'b':
+                arr = np.expand_dims(arr, axis=1)   # (L,1,b)
+            if pre.startswith('fm'):
+                if pre not in mtab:
+                    mtab[pre] = np.zeros((nspec,) + arr.shape, dtype=np.float32)
+                mtab[pre][index[bd]] = arr
+            else:
+                s, t = (index[x] for x in bd.split('-'))
+                tab = mtab.setdefault(pre, np.zeros((nspec, nspec) + arr.shape,
+                                                    dtype=np.float32))
+                tab[s, t] = arr
+        self._m_tab = mtab
 
     def _prepare(self, atoms):
         """Static geometry-independent quantities (distances, neighbours, q)."""
@@ -267,8 +342,13 @@ class IRFF(Calculator):
             if len(hbs):
                 cached.update(get_phb(p, engine.atom_name, len(engine.p_hb),
                                       engine.p_hb, len(hbs), hbs.tolist()))
-            if len(self._param_cache) >= 8:
-                self._param_cache.pop(next(iter(self._param_cache)))
+            size = sum(np.asarray(v).nbytes for v in cached.values())
+            # byte-bounded LRU: a torsion table is O(N) and can be large
+            self._param_bytes += size
+            while self._param_cache and self._param_bytes > 256_000_000:
+                self._param_bytes -= sum(
+                    np.asarray(v).nbytes
+                    for v in self._param_cache.pop(next(iter(self._param_cache))).values())
             self._param_cache[key] = cached
         P.update(cached)
 
@@ -286,30 +366,23 @@ class IRFF(Calculator):
                     bo_pairs=bo_pairs)
 
     # -- neural-network helpers (ReaxFF-nn extension) -----------------------
-    def _f_nn(self, pre, x_list, layer, edge=None):
+    def _f_nn(self, pre, x_list, layer, edge):
         """Differentiable multi-layer perceptron (port of irff_np.f_nn).
 
-        ``edge=(bi, bj)`` selects per-edge weights from the dense ``(n,n,..)``
-        tables for the sparse bond-order path; without it the weights are used
-        as-is (dense/NxN callers).
+        Weights are stored on species (``fm*``) or species-pair grids and
+        gathered for the ``edge=(i, j)`` atom indices, so no ``(n,n,..)``
+        weight tensors are needed.
         """
-        m = self._engine.m
-        n = len(self._engine.atom_name)
-
         def W(key):
-            v = np.asarray(m[pre + key])
-            if edge is None:
-                return v
-            if v.ndim == 4 and v.shape[0] == n and v.shape[1] == n:
-                return v[edge[0], edge[1]]       # (n,n,a,b) -> (m,a,b)
-            if v.ndim == 5 and v.shape[1] == n and v.shape[2] == n:
-                return v[:, edge[0], edge[1]]    # (L,n,n,a,b) -> (L,m,a,b)
-            return v
+            tab = np.asarray(self._m_tab[pre + key])
+            if pre.startswith('fm'):
+                return tab[self._spec_idx[edge[0]]]        # (nspec,..) -> (m,..)
+            return tab[self._spec_idx[edge[0]], self._spec_idx[edge[1]]]
 
         X = A.expand(A.stack(x_list, axis=-1), -2)
         o = A.sigmoid(A.matmul(X, W('wi')) + W('bi'))
         for l in range(layer):
-            o = A.sigmoid(A.matmul(o, W('w')[l]) + W('b')[l])
+            o = A.sigmoid(A.matmul(o, W('w')[:, l]) + W('b')[:, l])
         o = A.sigmoid(A.matmul(o, W('wo')) + W('bo'))
         return A.squeeze(o)
 
@@ -338,6 +411,119 @@ class IRFF(Calculator):
             H.append(Hsi[-1] + Hpi[-1] + Hpp[-1])
             D.append(A.scatter(H[-1], bi, n))
         return Hsi[-1], Hpi[-1], Hpp[-1], H[-1]
+
+    def _torsion_chunk(self, tors, start, stop, prep, P, pos_var, cell_var,
+                       bo, fbo, bopi, Dang, pidx, atol, return_components=False):
+        """Torsion energy for ``tors[start:stop]`` on its own AD tape.
+
+        The torsion expression creates O(m_tor) intermediate arrays (each
+        holding value + grad).  Evaluating it on the main tape would retain
+        all of them for the whole forward pass.  A per-chunk tape is
+        backward-ed and discarded immediately, so peak memory is O(chunk);
+        gradients are accumulated into the shared position/cell adjoints and
+        into the main-tape Vars the expression depends on.
+        """
+        sl = tors[start:stop]
+        ti, tj, tk, tl = sl[:, 0], sl[:, 1], sl[:, 2], sl[:, 3]
+        m_tor = len(tors)
+
+        sub = A.Tape()
+        pv = sub.variable(np.asarray(pos_var.value))
+        if cell_var is None:
+            cv = np.asarray(prep['cell'])
+            rcv = prep['rcell']
+        else:
+            cv = sub.variable(np.asarray(cell_var.value))
+            rcv = A.inv(cv)
+        # mirrors of the main-tape quantities this expression depends on
+        bo_s = sub.variable(np.asarray(bo.value))
+        fbo_s = sub.variable(np.asarray(fbo.value))
+        bopi_s = sub.variable(np.asarray(bopi.value))
+        Dang_s = sub.variable(np.asarray(Dang.value))
+
+        def geom(ii, jj):
+            return _pair_geom(pv, cv, rcv, ii, jj, self.safety)
+
+        def pg(x, ii, jj):
+            return A.pgather(x, pidx[ii, jj])
+
+        def tp(key):
+            v = np.asarray(P[key])
+            return v[start:stop] if v.ndim == 1 and v.shape[0] == m_tor else P[key]
+
+        rij, vrij = geom(ti, tj)
+        rjk, vrjk = geom(tj, tk)
+        rkl, vrkl = geom(tk, tl)
+        vrjl = vrjk + vrkl
+        rjl = A.sqrt(A.sum(vrjl * vrjl, axis=1))
+        vril = vrij + vrjl
+        ril = A.sqrt(A.sum(vril * vril, axis=1))
+        vrik = vrij + vrjk
+        rik = A.sqrt(A.sum(vrik * vrik, axis=1))
+        rij2, rjk2, rkl2 = rij ** 2, rjk ** 2, rkl ** 2
+        rjl2, ril2, rik2 = rjl ** 2, ril ** 2, rik ** 2
+        c_ijk = (rij2 + rjk2 - rik2) / (2.0 * rij * rjk)
+        s_ijk = A.sqrt(A.abs(1.0 - c_ijk ** 2))
+        c_jkl = (rjk2 + rkl2 - rjl2) / (2.0 * rjk * rkl)
+        s_jkl = A.sqrt(A.abs(1.0 - c_jkl ** 2))
+        c_kjl = (rjk2 + rjl2 - rkl2) / (2.0 * rjk * rjl)
+        s_kjl = A.sqrt(A.abs(1.0 - c_kjl ** 2))
+        fz = rij2 + rjl2 - ril2 - 2.0 * rij * rjl * c_ijk * c_kjl
+        fm = rij * rjl * s_ijk * s_kjl
+        small = np.logical_and(fm.value <= 0.000001, fm.value >= -0.000001)
+        fm = A.where(small, 1.0, fm)
+        fac = A.where(small, 0.0, 1.0)
+        cos_w = 0.5 * fz * fac / fm
+        cos_w = A.where(cos_w.value > 0.9999999, 1.0, cos_w)
+        cos_w = A.where(cos_w.value < -0.999999, -1.0, cos_w)
+        w = A.acos(cos_w)
+        cos2w = A.cos(2.0 * w)
+
+        botij, botjk, botkl = (pg(bo_s, ti, tj), pg(bo_s, tj, tk),
+                               pg(bo_s, tk, tl))
+        fijkl = pg(fbo_s, ti, tj) * pg(fbo_s, tj, tk) * pg(fbo_s, tk, tl)
+        Dj, Dk = Dang_s[tj], Dang_s[tk]
+        f_10 = ((1.0 - A.exp(-tp('tor2') * botij)) *
+                (1.0 - A.exp(-tp('tor2') * botjk)) *
+                (1.0 - A.exp(-tp('tor2') * botkl)))
+        delt = Dj + Dk
+        f11exp3 = A.exp(-tp('tor3') * delt)
+        f11exp4 = A.exp(tp('tor4') * delt)
+        f_11 = (2.0 + f11exp3) / (1.0 + f11exp3 + f11exp4)
+        bopjk = pg(bopi_s, tj, tk)
+        expv2 = A.exp(tp('tor1') * (2.0 - bopjk - f_11) ** 2)
+        cos3w = A.cos(3.0 * w)
+        v1 = 0.5 * tp('V1') * (1.0 + cos_w)
+        v2 = 0.5 * tp('V2') * expv2 * (1.0 - cos2w)
+        v3 = 0.5 * tp('V3') * (1.0 + cos3w)
+        Etor = A.sum(fijkl * f_10 * s_ijk * s_jkl * (v1 + v2 + v3))
+
+        exptol = np.exp(-np.asarray(P['cot2']) * (atol - 1.5) ** 2)
+        expij = A.exp(-np.asarray(P['cot2']) * (botij - 1.5) ** 2) - exptol
+        expjk = A.exp(-np.asarray(P['cot2']) * (botjk - 1.5) ** 2) - exptol
+        expkl = A.exp(-np.asarray(P['cot2']) * (botkl - 1.5) ** 2) - exptol
+        f_12 = expij * expjk * expkl
+        prod_ = 1.0 + (A.cos(w) ** 2 - 1.0) * s_ijk * s_jkl
+        Efcon = A.sum(fijkl * f_12 * tp('cot1') * prod_)
+
+        dbg = {}
+        if return_components:
+            dbg = dict(w=w, cos_w=cos_w, s_ijk=s_ijk, s_jkl=s_jkl,
+                       f_10=f_10, fijkl=fijkl, v1=v1, v2=v2, v3=v3,
+                       fz=fz, fm=fm, c_ijk=c_ijk, c_kjl=c_kjl,
+                       rij=rij, rjk=rjk, rjl=rjl, ril=ril, rik=rik)
+
+        (Etor + Efcon).backward()
+        np.add(pos_var.grad, pv.grad, out=pos_var.grad)
+        if cell_var is not None:
+            np.add(cell_var.grad, cv.grad, out=cell_var.grad)
+        for main, mirror in ((bo, bo_s), (fbo, fbo_s), (bopi, bopi_s),
+                             (Dang, Dang_s)):
+            np.add(main.grad, mirror.grad, out=main.grad)
+        etor, efcon = float(Etor.value), float(Efcon.value)
+        sub.pool.clear()
+        sub.ops.clear()
+        return etor, efcon, dbg
 
     # -- energy expression --------------------------------------------------
     def _energy(self, pos_var, prep, return_components=False, cell_var=None):
@@ -370,9 +556,11 @@ class IRFF(Calculator):
         rcbo_p = rcbo[bi, bj]
 
         def bg(key):
-            """Per-edge parameter value from the (n,n) parameter tables."""
-            v = P[key]
-            return v[bi, bj] if isinstance(v, np.ndarray) and v.ndim == 2 else v
+            """Per-edge parameter value from the species-pair tables."""
+            tab = self._pair_tab.get(key)
+            if tab is None:
+                return P[key]           # scalar / per-atom parameter
+            return tab[self._spec_idx[bi], self._spec_idx[bj]]
 
         def pg(x, ii, jj):
             """Gather an edge array at atom pairs, 0 when the pair is absent."""
@@ -550,68 +738,24 @@ class IRFF(Calculator):
             Etcon = A.sum(texp0 * texp1 * texp2 * texp3 * texp4 * fijk)
 
         # -- four-body (torsion) terms --------------------------------------
+        # Each chunk runs on its own tape (see _torsion_chunk) so the O(m_tor)
+        # intermediates never accumulate on the main tape.  Energies become
+        # constants whose derivatives were already accumulated into the shared
+        # position/cell adjoints and the main-tape Vars they depend on.
         tors = prep['tors']
         Etor = Efcon = 0.0
         if len(tors):
-            ti, tj, tk, tl = (tors[:, 0], tors[:, 1], tors[:, 2], tors[:, 3])
-            rij, vrij = geom(ti, tj)
-            rjk, vrjk = geom(tj, tk)
-            rkl, vrkl = geom(tk, tl)
-            vrjl = vrjk + vrkl
-            rjl = A.sqrt(A.sum(vrjl * vrjl, axis=1))
-            vril = vrij + vrjl
-            ril = A.sqrt(A.sum(vril * vril, axis=1))
-            vrik = vrij + vrjk
-            rik = A.sqrt(A.sum(vrik * vrik, axis=1))
-            rij2, rjk2, rkl2 = rij ** 2, rjk ** 2, rkl ** 2
-            rjl2, ril2, rik2 = rjl ** 2, ril ** 2, rik ** 2
-            c_ijk = (rij2 + rjk2 - rik2) / (2.0 * rij * rjk)
-            s_ijk = A.sqrt(A.abs(1.0 - c_ijk ** 2))
-            c_jkl = (rjk2 + rkl2 - rjl2) / (2.0 * rjk * rkl)
-            s_jkl = A.sqrt(A.abs(1.0 - c_jkl ** 2))
-            c_kjl = (rjk2 + rjl2 - rkl2) / (2.0 * rjk * rjl)
-            s_kjl = A.sqrt(A.abs(1.0 - c_kjl ** 2))
-            fz = rij2 + rjl2 - ril2 - 2.0 * rij * rjl * c_ijk * c_kjl
-            fm = rij * rjl * s_ijk * s_kjl
-            small = np.logical_and(fm.value <= 0.000001, fm.value >= -0.000001)
-            fm = A.where(small, 1.0, fm)
-            fac = A.where(small, 0.0, 1.0)
-            cos_w = 0.5 * fz * fac / fm
-            cos_w = A.where(cos_w.value > 0.9999999, 1.0, cos_w)
-            cos_w = A.where(cos_w.value < -0.999999, -1.0, cos_w)
-            w = A.acos(cos_w)
-            cos2w = A.cos(2.0 * w)
-
-            botij, botjk, botkl = pg(bo, ti, tj), pg(bo, tj, tk), pg(bo, tk, tl)
-            fijkl = pg(fbo, ti, tj) * pg(fbo, tj, tk) * pg(fbo, tk, tl)
-            Dj, Dk = Dang[tj], Dang[tk]
-            f_10 = ((1.0 - A.exp(-P['tor2'] * botij)) *
-                    (1.0 - A.exp(-P['tor2'] * botjk)) *
-                    (1.0 - A.exp(-P['tor2'] * botkl)))
-            delt = Dj + Dk
-            f11exp3 = A.exp(-P['tor3'] * delt)
-            f11exp4 = A.exp(P['tor4'] * delt)
-            f_11 = (2.0 + f11exp3) / (1.0 + f11exp3 + f11exp4)
-            bopjk = pg(bopi, tj, tk)
-            expv2 = A.exp(P['tor1'] * (2.0 - bopjk - f_11) ** 2)
-            cos3w = A.cos(3.0 * w)
-            v1 = 0.5 * P['V1'] * (1.0 + cos_w)
-            v2 = 0.5 * P['V2'] * expv2 * (1.0 - cos2w)
-            v3 = 0.5 * P['V3'] * (1.0 + cos3w)
-            Etor = A.sum(fijkl * f_10 * s_ijk * s_jkl * (v1 + v2 + v3))
-
-            exptol = A.exp(-P['cot2'] * (atol - 1.5) ** 2)
-            expij = A.exp(-P['cot2'] * (botij - 1.5) ** 2) - exptol
-            expjk = A.exp(-P['cot2'] * (botjk - 1.5) ** 2) - exptol
-            expkl = A.exp(-P['cot2'] * (botkl - 1.5) ** 2) - exptol
-            f_12 = expij * expjk * expkl
-            prod_ = 1.0 + (A.cos(w) ** 2 - 1.0) * s_ijk * s_jkl
-            Efcon = A.sum(fijkl * f_12 * P['cot1'] * prod_)
-            if return_components:
-                comp_dbg.update(w=w, cos_w=cos_w, s_ijk=s_ijk, s_jkl=s_jkl,
-                                f_10=f_10, fijkl=fijkl, v1=v1, v2=v2, v3=v3,
-                                fz=fz, fm=fm, c_ijk=c_ijk, c_kjl=c_kjl,
-                                rij=rij, rjk=rjk, rjl=rjl, ril=ril, rik=rik)
+            tchunk = 200_000
+            for start in range(0, len(tors), tchunk):
+                stop = min(start + tchunk, len(tors))
+                e1, e2, dbg = self._torsion_chunk(
+                    tors, start, stop, prep, P, pos_var, cell_var,
+                    bo, fbo, bopi, Dang, pidx, atol,
+                    return_components=return_components)
+                Etor += e1
+                Efcon += e2
+                if return_components and dbg:
+                    comp_dbg.update(dbg)
 
         # -- van der Waals and Coulomb --------------------------------------
         # Sparse pair list (GULP-style): only cutoff pairs of the 27 images are
@@ -633,11 +777,13 @@ class IRFF(Calculator):
             stop = min(start + chunk, m)
             ii, jj = pi[start:stop], pj[start:stop]
             coeff = imgs[pg[start:stop]]
-            # per-pair parameter values gathered from the dense NxN tables
-            # (a few global parameters, e.g. vdw1, may be plain scalars)
+            # per-pair parameter values gathered from species-pair tables
+            # (a few global parameters, e.g. vdw1, are plain scalars)
             def gather(key):
-                v = P[key]
-                return v[ii, jj] if isinstance(v, np.ndarray) else v
+                tab = self._pair_tab.get(key)
+                if tab is None:
+                    return P[key]
+                return tab[self._spec_idx[ii], self._spec_idx[jj]]
             vdw1 = gather('vdw1')
             gammaw = gather('gammaw')
             alfa = gather('alfa')
@@ -676,7 +822,8 @@ class IRFF(Calculator):
                    20.0 / self.vdwcut ** 7 * rr_ ** 7)
             if (getattr(self._engine, 'vdwnn', False)
                     and self._engine.VdwFunction == 1):
-                tpv = self._f_nn('fv', [rr_], self._engine.vdw_layer[1])
+                tpv = self._f_nn('fv', [rr_], self._engine.vdw_layer[1],
+                                 edge=(ii, jj))
             else:
                 tpv = tpc
             expvdw1 = A.exp(0.5 * alfa * (1.0 - f_13 / (2.0 * rvdw)))

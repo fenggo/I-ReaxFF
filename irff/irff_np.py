@@ -75,8 +75,10 @@ class IRFF_NP(object):
                nomb=False,  # this option is used when dealing with metal system
                mol=None,
                wf=False,
+               dense_params=True,
                label="IRFF", **kwargs):
       # Calculator.__init__(self,label=label, **kwargs)
+      self.dense_params = dense_params
       self.atoms        = atoms
       self.cell         = atoms.get_cell()
       self.atom_name    = self.atoms.get_chemical_symbols()
@@ -1126,23 +1128,25 @@ class IRFF_NP(object):
                 self.P[key][i] = self.p[key+'_'+sp]*unit_
       self.zpe = -np.sum(self.P['atomic']) + self.emol
 
-      for key in ['boc3','boc4','boc5','gamma','gammaw']:
-          self.P[key] = np.zeros([self.natom,self.natom],dtype=np.float32)
-          for i in range(self.natom):
-              for j in range(self.natom):
-                  self.P[key][i][j] = np.sqrt(self.p[key+'_'+self.atom_name[i]]*self.p[key+'_'+self.atom_name[j]],
-                                              dtype=np.float32)
-      
-      for key in p_bond:
-          unit_ = self.unit if key in self.punit else 1.0
-          self.P[key] = np.zeros([self.natom,self.natom],dtype=np.float32)
-          for i in range(self.natom):
-              for j in range(self.natom):
-                  bd = self.atom_name[i] + '-' + self.atom_name[j]
-                  if bd not in self.bonds:
-                     bd = self.atom_name[j] + '-' + self.atom_name[i]
-                  self.P[key][i][j] = self.p[key+'_'+bd]*unit_
-      
+      if self.dense_params:
+         for key in ['boc3','boc4','boc5','gamma','gammaw']:
+             self.P[key] = np.zeros([self.natom,self.natom],dtype=np.float32)
+             for i in range(self.natom):
+                 for j in range(self.natom):
+                     self.P[key][i][j] = np.sqrt(self.p[key+'_'+self.atom_name[i]]*self.p[key+'_'+self.atom_name[j]],
+                                                 dtype=np.float32)
+
+         for key in p_bond:
+             unit_ = self.unit if key in self.punit else 1.0
+             self.P[key] = np.zeros([self.natom,self.natom],dtype=np.float32)
+             for i in range(self.natom):
+                 for j in range(self.natom):
+                     bd = self.atom_name[i] + '-' + self.atom_name[j]
+                     if bd not in self.bonds:
+                        bd = self.atom_name[j] + '-' + self.atom_name[i]
+                     self.P[key][i][j] = self.p[key+'_'+bd]*unit_
+
+
       p_g  = ['boc1','boc2','coa2','ovun6','lp1','lp3',
               'ovun7','ovun8','val6','val9','val10','tor2',
               'tor3','tor4','cot2','coa4','ovun4',               
@@ -1169,7 +1173,11 @@ class IRFF_NP(object):
           pn = 'Dehb_' + h
           self.p[pn] = self.p[pn]*self.unit
 
-      if self.nn:
+      # Sparse callers (irff.irff) keep the species-level tables in _raw_m and
+      # gather them per neighbour pair at run time; avoid the O(N^2) dense
+      # expansion of set_m and the (n,n) parameter matrices entirely.
+      self._raw_m = m
+      if self.nn and self.dense_params:
          self.set_m(m)
 
   def set_m(self,m):
