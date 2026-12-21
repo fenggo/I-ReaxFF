@@ -980,6 +980,44 @@ class IRFF(Calculator):
             self.results['stress'] = stress.flat[[0, 4, 8, 5, 2, 1]]
         return self.results
 
+    def get_bond_energy(self, atoms=None):
+        """Compatibility hook for the active-learning MD driver (IRMD).
+
+        IRMD reads the bond-order intermediates (``re``, ``r``, ``bo0``,
+        ``bop``, ``Deltap``, ``Ebond``) from a LAMMPS-style calculator.  The
+        ASE calculator normally keeps those on the AD tape only, so this
+        method performs one explicit evaluation and exposes them as dense
+        ``(n, n)`` matrices.  It is never called on the normal energy/force
+        path, so it does not affect the calculator's performance.
+        """
+        if atoms is None:
+            atoms = self.atoms
+        symbols = tuple(atoms.get_chemical_symbols())
+        if self._engine is None or symbols != self._engine_symbols:
+            self._setup_engine(atoms)
+        prep = self._prepare(atoms)
+        tape = A.Tape()
+        pos_var = tape.variable(prep['positions'])
+        comp = self._energy(pos_var, prep, return_components=True)
+
+        # -- dense (n, n) matrices expected by IRMD --
+        n = len(atoms)
+        self.re = np.asarray(self._engine.re, dtype=np.float64)   # cutoff radii
+        self.r = np.asarray(prep['r'], dtype=np.float64)           # distances
+
+        def dense(edge_values):
+            """Scatter sparse edge array (m,) back to a dense (n, n) matrix."""
+            bi, bj = prep['bo_pairs'][0], prep['bo_pairs'][1]
+            mat = np.zeros((n, n), dtype=np.float64)
+            np.add.at(mat, (bi, bj), np.asarray(edge_values, dtype=np.float64))
+            return mat
+
+        self.bo0 = dense(comp['bo0'].value)
+        self.bop = dense(comp['bop'].value)
+        self.Deltap = np.asarray(comp['Delta'].value, dtype=np.float64)
+        self.Ebond = float(comp['ebond'].value)
+        return self.Ebond
+
     @staticmethod
     def analytic_stress(grad, positions, volume, voigt=True):
         """Analytic stress from the energy gradient (GULP strain convention).

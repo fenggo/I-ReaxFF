@@ -343,3 +343,26 @@ def test_cython_energy_matches_python():
         x, y = cy[k].value if hasattr(cy[k], 'value') else cy[k], \
                py[k].value if hasattr(py[k], 'value') else py[k]
         assert np.allclose(x, y, rtol=1e-10, atol=1e-10), (k, x, y)
+
+
+def test_get_bond_energy_compat(atoms):
+    """IRMD compatibility hook exposes dense bond-order matrices."""
+    a = atoms.copy()
+    ir = IRFF(libfile=FFIELD, nn=True, CalStress=False)
+    eb = ir.get_bond_energy(atoms=a)
+    n = len(a)
+    for key in ('re', 'r', 'bo0', 'bop'):
+        assert getattr(ir, key).shape == (n, n)
+    assert ir.Deltap.shape == (n,)
+    assert np.isfinite(eb) and np.isfinite(ir.bo0).all()
+    # symmetric bond-order matrices (dense rebuild from sparse edges)
+    assert np.allclose(ir.bo0, ir.bo0.T)
+    assert np.allclose(ir.bop, ir.bop.T)
+    # Ebond matches the energy component from a normal evaluation
+    from irff import _ad as A
+    ir._setup_engine(a)
+    prep = ir._prepare(a)
+    tape = A.Tape()
+    pv = tape.variable(prep['positions'])
+    comp = ir._energy(pv, prep, return_components=True)
+    assert abs(eb - float(comp['ebond'].value)) < 1e-10
