@@ -279,25 +279,46 @@ class IRFF(Calculator):
         self._pair_tab = pair
 
         # NN weights: 'fm*' are per-species, everything else per-species-pair.
+        # Lookup follows set_m exactly: bd = sp_i-sp_j, falling back to the
+        # reversed key when it is not in bonds (so [s,t] and [t,s] resolve to
+        # the same raw entry).  Indexing raw keys directly would fill only one
+        # triangle and silently zero the other half for mixed-species systems.
         raw = getattr(engine, '_raw_m', None) or {}
         mtab = {}
-        for key, val in raw.items():
-            pre, bd = key.rsplit('_', 1)
+        for pre in {k.rsplit('_', 1)[0] for k in raw}:
             kind = pre[2:]                      # 'wi','bi','wo','bo','w','b'
-            arr = np.asarray(val, dtype=np.float32)
-            if kind in ('bi', 'bo'):
-                arr = np.expand_dims(arr, axis=0)
-            elif kind == 'b':
-                arr = np.expand_dims(arr, axis=1)   # (L,1,b)
+
+            def shaped(val):
+                arr = np.asarray(val, dtype=np.float32)
+                if kind in ('bi', 'bo'):
+                    return np.expand_dims(arr, axis=0)
+                if kind == 'b':
+                    return np.expand_dims(arr, axis=1)   # (L,1,b)
+                return arr
+
             if pre.startswith('fm'):
-                if pre not in mtab:
-                    mtab[pre] = np.zeros((nspec,) + arr.shape, dtype=np.float32)
-                mtab[pre][index[bd]] = arr
+                for s, sp in enumerate(spec):
+                    key = pre + '_' + sp
+                    if key not in raw:
+                        continue
+                    arr = shaped(raw[key])
+                    if pre not in mtab:
+                        mtab[pre] = np.zeros((nspec,) + arr.shape, dtype=np.float32)
+                    mtab[pre][s] = arr
             else:
-                s, t = (index[x] for x in bd.split('-'))
-                tab = mtab.setdefault(pre, np.zeros((nspec, nspec) + arr.shape,
-                                                    dtype=np.float32))
-                tab[s, t] = arr
+                for s, sp1 in enumerate(spec):
+                    for t, sp2 in enumerate(spec):
+                        bd = sp1 + '-' + sp2
+                        if bd not in bonds:
+                            bd = sp2 + '-' + sp1
+                        key = pre + '_' + bd
+                        if key not in raw:
+                            continue
+                        arr = shaped(raw[key])
+                        if pre not in mtab:
+                            mtab[pre] = np.zeros((nspec, nspec) + arr.shape,
+                                                 dtype=np.float32)
+                        mtab[pre][s, t] = arr
         self._m_tab = mtab
 
     def _prepare(self, atoms):
@@ -766,7 +787,7 @@ class IRFF(Calculator):
         # are accumulated into the shared position/cell adjoints.  Energies
         # become constants on the main tape, which already has their derivative.
         qij = prep['qij']
-        pi, pj, pg = prep['pairs']
+        pi, pj, pimg = prep['pairs']
         imgs = prep['imgs']
         m = len(pi)
         # cap the number of pairs per tape to bound retained intermediates
@@ -776,7 +797,7 @@ class IRFF(Calculator):
         for start in range(0, m, chunk):
             stop = min(start + chunk, m)
             ii, jj = pi[start:stop], pj[start:stop]
-            coeff = imgs[pg[start:stop]]
+            coeff = imgs[pimg[start:stop]]
             # per-pair parameter values gathered from species-pair tables
             # (a few global parameters, e.g. vdw1, are plain scalars)
             def gather(key):
@@ -850,11 +871,12 @@ class IRFF(Calculator):
         Ehb = 0.0
         if len(hbs):
             hi, hj, hk = hbs[:, 0], hbs[:, 1], hbs[:, 2]
-            BOhb = bo0[hi, hj]
-            fhb_hb = fhb[hi, hj]
-            rij = r[hi, hj]
-            vrij = vr[hi, hj]
-            vrjk_ = vr[hj, hk]
+            # Sparse form: bo0/fhb are (m,) edge arrays, and pair geometry is
+            # rebuilt from gathers (the dense r/vr matrices no longer exist).
+            BOhb = pg(bo0, hi, hj)
+            fhb_hb = pg(fhb, hi, hj)
+            rij, vrij = geom(hi, hj)
+            _, vrjk_ = geom(hj, hk)
             exphb1 = 1.0 - A.exp(-P['hb1'] * BOhb)
             for i in range(-1, 2):
                 for j in range(-1, 2):

@@ -249,3 +249,64 @@ def test_sparse_long_range_pair_list(atoms):
                                         prep['rcell'], img, ir.vdwcut)
         assert np.array_equal(pi, ci) and np.array_equal(pj, cj)
         assert np.array_equal(pg, cg)
+
+
+def test_hbond_sparse_path():
+    """Hydrogen-bond term works on sparse edge arrays (mixed species)."""
+    from ase import Atoms
+
+    a = Atoms('H2O', positions=[[0, 0, 0], [0.95, 0, 0], [0, 0.95, 0]],
+              cell=[8, 8, 8], pbc=True).repeat((2, 2, 2))
+    ir = IRFF(libfile=FFIELD, nn=True, CalStress=True)
+    a.calc = ir
+    e = a.get_potential_energy()
+    f = a.get_forces()
+    s = a.get_stress()
+    prep = ir._prepare(a)
+    assert len(prep['hbs']) > 0
+    assert np.isfinite(e)
+    assert np.all(np.isfinite(f))
+    assert np.all(np.isfinite(s))
+
+    # analytic forces must match finite differences on the full energy
+    eps = 1e-5
+    fd = np.zeros((4, 3))
+    for i in range(4):
+        for c in range(3):
+            b = a.copy()
+            b.calc = ir
+            pos = b.get_positions()
+            pos[i, c] += eps
+            b.set_positions(pos)
+            ep = b.get_potential_energy()
+            pos[i, c] -= 2 * eps
+            b.set_positions(pos)
+            em = b.get_potential_energy()
+            fd[i, c] = -(ep - em) / (2 * eps)
+    assert np.max(np.abs(f[:4] - fd)) < 1e-4
+
+
+def test_mixed_species_weight_tables():
+    """Species-pair NN weight tables are symmetric like set_m's dense ones."""
+    from ase import Atoms
+    from irff.irff_np import IRFF_NP
+
+    a = Atoms('H2O', positions=[[0, 0, 0], [0.95, 0, 0], [0, 0.95, 0]],
+              cell=[8, 8, 8], pbc=True).repeat((2, 2, 2))
+    ir = IRFF(libfile=FFIELD, nn=True, CalStress=False)
+    ir._setup_engine(a)
+    prep = ir._prepare(a)
+    bi, bj = prep['bo_pairs'][0], prep['bo_pairs'][1]
+    si, sj = ir._spec_idx[bi], ir._spec_idx[bj]
+    dense = IRFF_NP(atoms=a, libfile=FFIELD, nn=True, dense_params=True)
+
+    for key in ['fewi', 'febi', 'fewo', 'febo', 'fmwi', 'fmbi', 'fmwo', 'fmbo']:
+        mine = np.asarray(ir._m_tab[key])
+        mine = mine[si] if key.startswith('fm') else mine[si, sj]
+        theirs = np.asarray(dense.m[key])[bi, bj]
+        assert np.max(np.abs(mine - theirs)) < 1e-6, key
+    for key in ['few', 'feb', 'fmw', 'fmb']:
+        mine = np.asarray(ir._m_tab[key])
+        mine = mine[si] if key.startswith('fm') else mine[si, sj]
+        theirs = np.moveaxis(np.asarray(dense.m[key])[:, bi, bj], 0, 1)
+        assert np.max(np.abs(mine - theirs)) < 1e-6, key
