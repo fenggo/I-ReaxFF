@@ -149,7 +149,7 @@ cdef class Var:
     def __rtruediv__(self, other):
         return div(other, self)
 
-    def __pow__(self, other):
+    def __pow__(self, other, modulo):
         return power(self, other)
 
     def __rpow__(self, other):
@@ -566,7 +566,7 @@ cdef void _apply(Tape t, _Op op) except *:
     cdef cnp.ndarray g = o.grad
     cdef cnp.ndarray a_val, b_val
     cdef object data = op.data
-    cdef object axis, tmp
+    cdef object axis, tmp, prod_val
     cdef Py_ssize_t i, k
 
     if op.code <= OP_POW:
@@ -634,7 +634,16 @@ cdef void _apply(Tape t, _Op op) except *:
         va = <Var>t.pool[op.a]
         tmp = _reduce_grad(va, o, data)
         if op.code == OP_PROD:
-            tmp = tmp * o.value / np.where(va.value != 0, va.value, 1.0)
+            # Product rule: d(prod_j x_j)/dx_i = prod / x_i.  The reduced
+            # value must be broadcast along the *reduction* axis; numpy
+            # otherwise aligns a (K,) result with the last axis and scales
+            # the wrong slice (e.g. columns instead of rows for axis=1).
+            axis = data[0]
+            if axis is not None and not data[1]:  # keepdims=False
+                prod_val = np.expand_dims(o.value, axis=axis)
+            else:
+                prod_val = o.value
+            tmp = tmp * prod_val / np.where(va.value != 0, va.value, 1.0)
         _accum(va, tmp)
         return
 

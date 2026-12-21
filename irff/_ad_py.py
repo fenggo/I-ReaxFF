@@ -392,10 +392,14 @@ def prod(x, axis=None, keepdims=False):
     def bwd():
         if axis is None:
             g = np.full(xv.value.shape, out.grad)
+            prod_val = out.value
         else:
             g = np.expand_dims(out.grad, axis=axis) if keepdims else np.broadcast_to(
                 np.expand_dims(out.grad, axis=axis), xv.value.shape)
-        xv.grad = xv.grad + g * out.value / np.where(xv.value != 0, xv.value, 1.0)
+            # Broadcast the reduced product along the reduction axis so the
+            # product rule d(prod_j x_j)/dx_i = prod/x_i scales the right slice.
+            prod_val = out.value if keepdims else np.expand_dims(out.value, axis=axis)
+        xv.grad = xv.grad + g * prod_val / np.where(xv.value != 0, xv.value, 1.0)
 
     tape.record((xv,), bwd)
     return out
