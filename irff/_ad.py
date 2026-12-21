@@ -10,9 +10,11 @@ try:
     from ._ad_core import (Tape, Var, add, sub, mul, div, power, exp, log,
                            sqrt, abs_, abs, square, sin, cos, tanh, acos,
                            ceil, sigmoid, relu, clip, where, sum_, sum, prod,
-                           expand, squeeze, inv, transpose, matmul, stack)
+                           expand, squeeze, inv, transpose, matmul, stack,
+                           scatter, pgather)
 except ImportError:  # pragma: no cover - numpy-only fallback
     from ._ad_py import (Tape, Var, add, sub, mul, div, power, exp, log,
                          sqrt, abs_, abs, square, sin, cos, tanh, acos,
                          ceil, sigmoid, relu, clip, where, sum_, sum, prod,
-                         expand, squeeze, inv, transpose, matmul, stack)
+                         expand, squeeze, inv, transpose, matmul, stack,
+                         scatter, pgather)

@@ -30,7 +30,7 @@ except ImportError:
 
 try:
     from ._reaxff_core import (pair_vectors, build_neighbors, qeq_charges,
-                               long_range_pairs)
+                               long_range_pairs, bond_order_pairs)
     _HAS_CYTHON = True
 except ImportError:  # pragma: no cover - fallback on pure-python installs
     _HAS_CYTHON = False
@@ -89,6 +89,24 @@ except ImportError:  # pragma: no cover - fallback on pure-python installs
             pg.append(np.full(len(i), g, dtype=np.int32))
         return (np.concatenate(pi), np.concatenate(pj), np.concatenate(pg))
 
+    def bond_order_pairs(positions, cell, rcell, rcbo, rmin=1.0e-4):
+        """Numpy fallback for the sparse bond-order pair list."""
+        n = len(positions)
+        dv = positions[None, :, :] - positions[:, None, :]
+        vf = np.dot(dv, rcell)
+        vf = np.where(vf - 0.5 > 0, vf - 1.0, vf)
+        vf = np.where(vf + 0.5 < 0, vf + 1.0, vf)
+        v = np.dot(vf, cell)
+        r = np.sqrt(np.sum(v * v, axis=2))
+        ok = (r > rmin) & (r <= rcbo)
+        np.fill_diagonal(ok, False)
+        bi, bj = np.nonzero(ok)
+        bi = bi.astype(np.int32)
+        bj = bj.astype(np.int32)
+        pidx = np.full((n, n), -1, dtype=np.int32)
+        pidx[bi, bj] = np.arange(len(bi), dtype=np.int32)
+        return bi, bj, pidx[bj, bi], pidx
+
 
 # ---------------------------------------------------------------------------
 # differentiable helper functions (mirror irff_np.py, in AD operations)
@@ -104,6 +122,21 @@ def _taper(r, rmin, rmax):
     rd = rm - r2
     trm1 = rm + 2.0 * r2 - 3.0 * rmax * r20
     return rterm * rd * rd * trm1 + r3
+
+
+def _pair_geom(pv, cv, rcv, ii, jj, safety):
+    """Minimum-image distance and vector for arbitrary atom-pair indices.
+
+    Used by the angle/torsion terms, whose neighbour lists can contain pairs
+    that are not in the bond-order pair list (``rcuta`` may exceed ``rcbo``).
+    Rebuilding them from gathers is cheap and keeps everything differentiable.
+    """
+    dv = pv[jj] - pv[ii]
+    vf = A.matmul(dv, rcv)
+    vf = A.where(vf.value - 0.5 > 0, vf - 1.0, vf)
+    vf = A.where(vf.value + 0.5 < 0, vf + 1.0, vf)
+    vrp = A.matmul(vf, cv)
+    return A.sqrt(A.sum(vrp * vrp, axis=1) + safety), vrp
 
 
 def _rtaper(r, rmin, rmax):
@@ -244,43 +277,66 @@ class IRFF(Calculator):
                          for j in range(-1, 2) for k in range(-1, 2)],
                         dtype=np.float64)
         pairs = long_range_pairs(positions, cell, rcell, imgs, self.vdwcut)
+        bo_pairs = bond_order_pairs(positions, cell, rcell,
+                                    np.asarray(engine.rcbo, dtype=np.float64))
 
         return dict(cell=cell, rcell=rcell, positions=positions,
                     vr=vr, r=r, angs=angs, tors=tors, hbs=hbs,
-                    q=q, qij=qij, P=P, imgs=imgs, pairs=pairs)
+                    q=q, qij=qij, P=P, imgs=imgs, pairs=pairs,
+                    bo_pairs=bo_pairs)
 
     # -- neural-network helpers (ReaxFF-nn extension) -----------------------
-    def _f_nn(self, pre, x_list, layer):
-        """Differentiable multi-layer perceptron (port of irff_np.f_nn)."""
+    def _f_nn(self, pre, x_list, layer, edge=None):
+        """Differentiable multi-layer perceptron (port of irff_np.f_nn).
+
+        ``edge=(bi, bj)`` selects per-edge weights from the dense ``(n,n,..)``
+        tables for the sparse bond-order path; without it the weights are used
+        as-is (dense/NxN callers).
+        """
         m = self._engine.m
-        X = A.expand(A.stack(x_list, axis=2), 2)
-        o = A.sigmoid(A.matmul(X, m[pre + 'wi']) + m[pre + 'bi'])
+        n = len(self._engine.atom_name)
+
+        def W(key):
+            v = np.asarray(m[pre + key])
+            if edge is None:
+                return v
+            if v.ndim == 4 and v.shape[0] == n and v.shape[1] == n:
+                return v[edge[0], edge[1]]       # (n,n,a,b) -> (m,a,b)
+            if v.ndim == 5 and v.shape[1] == n and v.shape[2] == n:
+                return v[:, edge[0], edge[1]]    # (L,n,n,a,b) -> (L,m,a,b)
+            return v
+
+        X = A.expand(A.stack(x_list, axis=-1), -2)
+        o = A.sigmoid(A.matmul(X, W('wi')) + W('bi'))
         for l in range(layer):
-            o = A.sigmoid(A.matmul(o, m[pre + 'w'][l]) + m[pre + 'b'][l])
-        o = A.sigmoid(A.matmul(o, m[pre + 'wo']) + m[pre + 'bo'])
+            o = A.sigmoid(A.matmul(o, W('w')[l]) + W('b')[l])
+        o = A.sigmoid(A.matmul(o, W('wo')) + W('bo'))
         return A.squeeze(o)
 
-    def _message_passing(self, bop, bop_si, bop_pi, bop_pp, Deltap, eye):
-        """Port of irff_np.message_passing (MessageFunction 3)."""
+    def _message_passing_sparse(self, bop, bop_si, bop_pi, bop_pp, Deltap,
+                                bi, bj, rev, n):
+        """Sparse-edge version of ``_message_passing`` (MessageFunction 3).
+
+        The MLP is evaluated on the ``m`` neighbour edges instead of every
+        ``(i, j)`` entry; ``rev`` supplies the reverse edge used by
+        ``Fj = Fi.T``.  Atom-wise sums become scatters.
+        """
         engine = self._engine
-        m = engine.m
         layer = engine.mf_layer[1]
         H = [bop]
         Hsi, Hpi, Hpp = [bop_si], [bop_pi], [bop_pp]
         D = [Deltap]
         for _t in range(1, engine.messages + 1):
-            Di = A.expand(D[-1], 0) * eye
-            Dj = A.expand(D[-1], 1) * eye
-            Dbi = Di - H[-1]
-            Dbj = Dj - H[-1]
-            Fi = self._f_nn('fm', [Dbj, H[-1], Dbi], layer)
-            Fj = A.transpose(Fi, axes=[1, 0, 2])
-            F = Fi * Fj
-            Hsi.append(Hsi[-1] * F[:, :, 0])
-            Hpi.append(Hpi[-1] * F[:, :, 1])
-            Hpp.append(Hpp[-1] * F[:, :, 2])
+            Dbj = D[-1][bi] - H[-1]        # dense Dj - H, Dj[i,j] = D[i]
+            Dbi = D[-1][bj] - H[-1]        # dense Di - H, Di[i,j] = D[j]
+            Fi = self._f_nn('fm', [Dbj, H[-1], Dbi], layer,
+                                  edge=(bi, bj))
+            F = Fi * Fi[rev]
+            Hsi.append(Hsi[-1] * F[:, 0])
+            Hpi.append(Hpi[-1] * F[:, 1])
+            Hpp.append(Hpp[-1] * F[:, 2])
             H.append(Hsi[-1] + Hpi[-1] + Hpp[-1])
-            D.append(A.sum(H[-1], axis=1))
+            D.append(A.scatter(H[-1], bi, n))
         return Hsi[-1], Hpi[-1], Hpp[-1], H[-1]
 
     # -- energy expression --------------------------------------------------
@@ -305,118 +361,121 @@ class IRFF(Calculator):
         hbtol = self._engine.hbtol
         n = len(pos_var)
 
-        # -- minimum-image distances (differentiable) -----------------------
-        vr = A.expand(pos_var, 0) - A.expand(pos_var, 1)
-        vrf = A.matmul(vr, rcell)
-        vrf = A.where(vrf.value - 0.5 > 0, vrf - 1.0, vrf)
-        vrf = A.where(vrf.value + 0.5 < 0, vrf + 1.0, vrf)
-        vr = A.matmul(vrf, cell)
-        r2 = A.sum(vr * vr, axis=2) + self.safety
-        r = A.sqrt(r2)
+        # -- minimum-image distances & bond orders ---------------------------
+        # Sparse neighbour-pair form (GULP-style): bond orders live on (m,)
+        # edge arrays and atom-wise sums become scatter reductions.  Angle
+        # and torsion terms gather from these edges through pidx; pairs
+        # outside the bond-order cutoff return zero via pgather's sentinel.
+        bi, bj, rev, pidx = prep['bo_pairs']
+        rcbo_p = rcbo[bi, bj]
 
-        # -- bond orders -----------------------------------------------------
-        frc = A.where(np.logical_or(r.value > rcbo, r.value <= 0.0001), 0.0, 1.0)
-        bodiv1 = r / P['rosi']
-        bopow1 = A.power(bodiv1, P['bo2'])
-        eterm1 = (1.0 + botol) * A.exp(P['bo1'] * bopow1) * frc
-        bodiv2 = r / P['ropi']
-        bopow2 = A.power(bodiv2, P['bo4'])
-        eterm2 = A.exp(P['bo3'] * bopow2) * frc
-        bodiv3 = r / P['ropp']
-        bopow3 = A.power(bodiv3, P['bo6'])
-        eterm3 = A.exp(P['bo5'] * bopow3) * frc
+        def bg(key):
+            """Per-edge parameter value from the (n,n) parameter tables."""
+            v = P[key]
+            return v[bi, bj] if isinstance(v, np.ndarray) and v.ndim == 2 else v
+
+        def pg(x, ii, jj):
+            """Gather an edge array at atom pairs, 0 when the pair is absent."""
+            return A.pgather(x, pidx[ii, jj])
+
+        def geom(ii, jj):
+            return _pair_geom(pos_var, cell, rcell, ii, jj, self.safety)
+
+        rp, vrp = geom(bi, bj)
+        frc = A.where(np.logical_or(rp.value > rcbo_p, rp.value <= 0.0001),
+                      0.0, 1.0)
+        bopow1 = A.power(rp / bg('rosi'), bg('bo2'))
+        eterm1 = (1.0 + botol) * A.exp(bg('bo1') * bopow1) * frc
+        bopow2 = A.power(rp / bg('ropi'), bg('bo4'))
+        eterm2 = A.exp(bg('bo3') * bopow2) * frc
+        bopow3 = A.power(rp / bg('ropp'), bg('bo6'))
+        eterm3 = A.exp(bg('bo5') * bopow3) * frc
 
         bop_si = _taper(eterm1, botol, 2.0 * botol) * (eterm1 - botol)
         bop_pi = _taper(eterm2, botol, 2.0 * botol) * eterm2
         bop_pp = _taper(eterm3, botol, 2.0 * botol) * eterm3
         bop = bop_si + bop_pi + bop_pp
-        Deltap = A.sum(bop, axis=1)
+        Deltap = A.scatter(bop, bi, n)            # sum_j bop[i,j]
 
-        # f1 / f2 / f3
-        Dv = A.expand(Deltap - P['val'], 0)
-        dexpf2 = A.exp(-P['boc1'] * Dv)
-        f_2 = dexpf2 + dexpf2.T
-        dexpf3 = A.exp(-P['boc2'] * Dv)
-        f3log = A.log(0.5 * (dexpf3 + dexpf3.T))
-        f_3 = (-1.0 / P['boc2']) * f3log
-        VAL = A.expand(P['val'], 1)
-        VALt = A.expand(P['val'], 0)
-        f_1 = 0.5 * ((VAL + f_2) / (VAL + f_2 + f_3) +
-                     (VALt + f_2) / (VALt + f_2 + f_3))
+        # f1 / f2 / f3: dexpf2/f3 are per-atom, f2/f3/f1 are per-edge
+        Dv0 = Deltap - P['val']
+        dexpf2 = A.exp(-P['boc1'] * Dv0)
+        dexpf3 = A.exp(-P['boc2'] * Dv0)
+        f2_p = dexpf2[bj] + dexpf2[bi]
+        f3_p = (-1.0 / P['boc2']) * A.log(0.5 * (dexpf3[bj] + dexpf3[bi]))
+        val_i, val_j = P['val'][bi], P['val'][bj]
+        f_1 = 0.5 * ((val_i + f2_p) / (val_i + f2_p + f3_p) +
+                     (val_j + f2_p) / (val_j + f2_p + f3_p))
 
         # f4 / f5
         D_boc = Deltap - P['valboc']
-        DELTA = A.expand(D_boc, 1)
-        DELTAt = DELTA.T
-        df4 = P['boc4'] * bop * bop - DELTA
-        f4r = A.exp(-P['boc3'] * df4 + P['boc5'])
-        df5 = P['boc4'] * bop * bop - DELTAt
-        f5r = A.exp(-P['boc3'] * df5 + P['boc5'])
-        f_4 = 1.0 / (1.0 + f4r)
-        f_5 = 1.0 / (1.0 + f5r)
+        boc4_p = bg('boc4')
+        df4 = boc4_p * bop * bop - D_boc[bi]
+        df5 = boc4_p * bop * bop - D_boc[bj]
+        f_4 = 1.0 / (1.0 + A.exp(-bg('boc3') * df4 + bg('boc5')))
+        f_5 = 1.0 / (1.0 + A.exp(-bg('boc3') * df5 + bg('boc5')))
 
-        f11 = A.where(np.asarray(P['ovcorr']) >= 0.0001, f_1, 1.0)
-        cond13 = np.logical_and(np.asarray(P['ovcorr']) >= 0.0001,
-                                np.asarray(P['corr13']) >= 0.0001)
+        ovcorr_p = bg('ovcorr') >= 0.0001
+        corr13_p = bg('corr13') >= 0.0001
+        cond13 = np.logical_and(ovcorr_p, corr13_p)
+        f11 = A.where(ovcorr_p, f_1, 1.0)
         f12 = A.where(cond13, f_1, 1.0)
         F11 = f11 * f12
         F45_ = f_4 * f_5
-        F45 = A.where(np.asarray(P['corr13']) >= 0.0001, F45_, 1.0)
+        F45 = A.where(corr13_p, F45_, 1.0)
         F = F11 * F45
         bo0 = bop * f11 * F45
-        eye = 1.0 - np.eye(n)
+        # eye[i,j] = 1 for i != j; all sparse edges have i != j
+        bo = A.relu(bo0 - atol)
 
         if self.nn:
-            # ReaxFF-nn: message passing replaces the bond-order correction
-            bosi, bopi, bopp, bo0 = self._message_passing(
-                bop, bop_si, bop_pi, bop_pp, Deltap, eye)
-            bo = A.relu(bo0 - atol * eye)
-            bso = P['ovun1'] * P['Desi'] * bo0
-            Delta = A.sum(bo0, axis=1)
-            Dv = A.expand(Delta - P['val'], 0)  # get_ebond recomputes Dv
+            bosi, bopi, bopp, bo0 = self._message_passing_sparse(
+                bop, bop_si, bop_pi, bop_pp, Deltap, bi, bj, rev, n)
+            bo = A.relu(bo0 - atol)
+            Delta = A.scatter(bo0, bi, n)
+            Dv0 = Delta - P['val']
             ef = self._engine.EnergyFunction
             if ef == 1:
                 nn_esi = self._f_nn('fe', [bosi, bopi, bopp],
-                                    self._engine.be_layer[1])
-                esi = P['Desi'] * nn_esi * A.where(bo0.value < 1.0e-7, 0.0, 1.0)
+                                    self._engine.be_layer[1],
+                                    edge=(bi, bj))
+                esi = bg('Desi') * nn_esi * A.where(bo0.value < 1.0e-7, 0.0, 1.0)
             elif ef == 0:
-                powb = A.power(bosi + self.safety, P['be2'])
-                expb = A.exp(P['be1'] * (1.0 - powb))
-                esi = (P['Desi'] * bosi * expb + P['Depi'] * bopi +
-                       P['Depp'] * bopp)
+                powb = A.power(bosi + self.safety, bg('be2'))
+                expb = A.exp(bg('be1') * (1.0 - powb))
+                esi = (bg('Desi') * bosi * expb + bg('Depi') * bopi +
+                       bg('Depp') * bopp)
             else:
                 raise NotImplementedError('EnergyFunction %d' % ef)
             Ebond = 0.5 * A.sum(-esi)
         else:
-            bo = A.relu(bo0 - atol * eye)
             bopi = bop_pi * F
             bopp = bop_pp * F
             bosi = A.relu(bo0 - bopi - bopp)
-            bso = P['ovun1'] * P['Desi'] * bo0
-            Delta = A.sum(bo0, axis=1)
-            powb = A.power(bosi + self.safety, P['be2'])
-            expb = A.exp(P['be1'] * (1.0 - powb))
-            esi = (P['Desi'] * bosi * expb + P['Depi'] * bopi +
-                   P['Depp'] * bopp)
+            Delta = A.scatter(bo0, bi, n)
+            powb = A.power(bosi + self.safety, bg('be2'))
+            expb = A.exp(bg('be1') * (1.0 - powb))
+            esi = (bg('Desi') * bosi * expb + bg('Depi') * bopi +
+                   bg('Depp') * bopp)
             Ebond = 0.5 * A.sum(-esi)
 
         fbo = _taper(bo0, atol, 2.0 * atol)
         fhb = _taper(bo0, hbtol, 2.0 * hbtol)
 
-        # -- lone pair / over- and under-coordination ------------------------
+        # -- lone pair / over- and under-coordination -----------------------
         NLPOPT = 0.5 * (P['vale'] - P['val'])
         Delta_e = 0.5 * (Delta - P['vale'])
         DE = A.relu(-A.ceil(Delta_e))
         nlp = DE + A.exp(-P['lp1'] * 4.0 * A.square(1.0 + Delta_e + DE))
         Delta_lp = NLPOPT - nlp
         Dlp = Delta - P['val'] - Delta_lp
-        Dpil = A.sum(A.expand(Dlp, 0) * (bopi + bopp), axis=1)
+        Dpil = A.scatter((bopi + bopp) * Dlp[bj], bi, n)
         explp = 1.0 + A.exp(-75.0 * Delta_lp)
         Elone = A.sum(P['lp2'] * Delta_lp / explp)
 
-        so = A.sum(P['ovun1'] * P['Desi'] * bo0, axis=1)
+        so = A.scatter(bg('ovun1') * bg('Desi') * bo0, bi, n)
         lpcorr = Delta_lp / (1.0 + P['ovun3'] * A.exp(P['ovun4'] * Dpil))
-        Delta_lpcorr = Dv[0] - lpcorr
+        Delta_lpcorr = Dv0 - lpcorr
         otrm1 = 1.0 / (Delta_lpcorr + P['val'])
         otrm2 = 1.0 / (1.0 + A.exp(P['ovun2'] * Delta_lpcorr))
         Eover = A.sum(so * otrm1 * Delta_lpcorr * otrm2)
@@ -433,18 +492,21 @@ class IRFF(Calculator):
         comp_dbg = {}
         if len(angs):
             ai, aj, ak = angs[:, 0], angs[:, 1], angs[:, 2]
-            Rij, Rjk, Rik = r[ai, aj], r[aj, ak], r[ai, ak]
+            Rij, _ = geom(ai, aj)
+            Rjk, _ = geom(aj, ak)
+            Rik, _ = geom(ai, ak)
             cos_theta = (Rij * Rij + Rjk * Rjk - Rik * Rik) / (2.0 * Rij * Rjk)
             cos_theta = A.where(cos_theta.value < -0.9999999999, -0.9999999999, cos_theta)
             cos_theta = A.where(cos_theta.value > 0.9999999999, 0.9999999999, cos_theta)
             theta = A.acos(cos_theta)
 
             Dang = Delta - P['valang']
-            boaij, boajk = bo[ai, aj], bo[aj, ak]
-            fijk = fbo[ai, aj] * fbo[aj, ak]
+            boaij, boajk = pg(bo, ai, aj), pg(bo, aj, ak)
+            fijk = pg(fbo, ai, aj) * pg(fbo, aj, ak)
             dang = Dang[aj]
-            PBO = A.prod(A.exp(-A.power(bo + self.safety, 8)), axis=1)
-            sbo = A.sum(bopi + bopp, axis=1)[aj]
+            # product over j; absent pairs contribute exp(-(safety)**8) == 1
+            PBO = A.exp(A.scatter(-A.power(bo + self.safety, 8), bi, n))
+            sbo = A.scatter(bopi + bopp, bi, n)[aj]
             pbo = PBO[aj]
             rnlp = nlp[aj]
             SBO = sbo - (1.0 - pbo) * (dang + P['val8'] * rnlp)
@@ -470,7 +532,7 @@ class IRFF(Calculator):
                 comp_dbg.update(theta=theta, SBO3=SBO3, thet0=thet0, f7=f7,
                                 f8=f8, fijk=fijk, sbo=sbo)
 
-            Dvang = Dv[0][aj]
+            Dvang = Dv0[aj]
             exp3 = A.exp(-P['pen3'] * Dvang)
             exp4 = A.exp(P['pen4'] * Dvang)
             f9 = (2.0 + exp3) / (1.0 + exp3 + exp4)
@@ -492,12 +554,11 @@ class IRFF(Calculator):
         Etor = Efcon = 0.0
         if len(tors):
             ti, tj, tk, tl = (tors[:, 0], tors[:, 1], tors[:, 2], tors[:, 3])
-            rij, rjk, rkl = r[ti, tj], r[tj, tk], r[tk, tl]
-            vrjk = vr[tj, tk]
-            vrkl = vr[tk, tl]
+            rij, vrij = geom(ti, tj)
+            rjk, vrjk = geom(tj, tk)
+            rkl, vrkl = geom(tk, tl)
             vrjl = vrjk + vrkl
             rjl = A.sqrt(A.sum(vrjl * vrjl, axis=1))
-            vrij = vr[ti, tj]
             vril = vrij + vrjl
             ril = A.sqrt(A.sum(vril * vril, axis=1))
             vrik = vrij + vrjk
@@ -521,8 +582,8 @@ class IRFF(Calculator):
             w = A.acos(cos_w)
             cos2w = A.cos(2.0 * w)
 
-            botij, botjk, botkl = bo[ti, tj], bo[tj, tk], bo[tk, tl]
-            fijkl = fbo[ti, tj] * fbo[tj, tk] * fbo[tk, tl]
+            botij, botjk, botkl = pg(bo, ti, tj), pg(bo, tj, tk), pg(bo, tk, tl)
+            fijkl = pg(fbo, ti, tj) * pg(fbo, tj, tk) * pg(fbo, tk, tl)
             Dj, Dk = Dang[tj], Dang[tk]
             f_10 = ((1.0 - A.exp(-P['tor2'] * botij)) *
                     (1.0 - A.exp(-P['tor2'] * botjk)) *
@@ -531,7 +592,7 @@ class IRFF(Calculator):
             f11exp3 = A.exp(-P['tor3'] * delt)
             f11exp4 = A.exp(P['tor4'] * delt)
             f_11 = (2.0 + f11exp3) / (1.0 + f11exp3 + f11exp4)
-            bopjk = bopi[tj, tk]
+            bopjk = pg(bopi, tj, tk)
             expv2 = A.exp(P['tor1'] * (2.0 - bopjk - f_11) ** 2)
             cos3w = A.cos(3.0 * w)
             v1 = 0.5 * P['V1'] * (1.0 + cos_w)
@@ -673,7 +734,7 @@ class IRFF(Calculator):
                         eang=Eang, epen=Epen, etcon=Etcon, etor=Etor,
                         efcon=Efcon, evdw=Evdw, ecoul=Ecoul, ehb=Ehb,
                         eself=Eself, bo0=bo0, bop=bop, Delta=Delta,
-                        r=r)
+                        r=rp)
             return comp_dbg
         total = (Ebond + Elone + Eover + Eunder + Eang + Epen + Etcon +
                  Etor + Efcon + Evdw + Ecoul + Ehb + Eself)

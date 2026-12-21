@@ -487,3 +487,39 @@ def stack(values, axis=0):
 
 # friendly aliases
 sum = sum_
+
+
+def scatter(x, idx, n):
+    """Scatter edge values onto atoms: ``out[a] = sum(x[e] for idx[e]==a)``."""
+    tape = x.tape if isinstance(x, Var) else None
+    xv = _as_var(x, tape)
+    idxv = np.asarray(idx, dtype=np.intp)
+    val = np.zeros((n,) + xv.value.shape[1:], dtype=np.float64)
+    np.add.at(val, idxv, xv.value)
+    if tape is None or (isinstance(x, Var) and x.is_const):
+        return Var(val)
+    out = Var(val, tape=tape)
+
+    def bwd():
+        xv.grad = xv.grad + out.grad[idxv]
+
+    tape.record((xv,), bwd)
+    return out
+
+
+def pgather(x, idx):
+    """Gather edges by index, returning 0 where ``idx == -1``."""
+    tape = x.tape if isinstance(x, Var) else None
+    xv = _as_var(x, tape)
+    idxv = np.asarray(idx, dtype=np.intp)
+    ok = idxv >= 0
+    val = np.where(ok, xv.value[np.maximum(idxv, 0)], 0.0)
+    if tape is None or (isinstance(x, Var) and x.is_const):
+        return Var(val)
+    out = Var(val, tape=tape)
+
+    def bwd():
+        np.add.at(xv.grad, idxv[ok], out.grad[ok])
+
+    tape.record((xv,), bwd)
+    return out

@@ -186,6 +186,69 @@ def long_range_pairs(double[:, ::1] positions, double[:, ::1] cell,
 
 
 # ---------------------------------------------------------------------------
+# bond-order neighbour pairs
+# ---------------------------------------------------------------------------
+def bond_order_pairs(double[:, ::1] positions, double[:, ::1] cell,
+                     double[:, ::1] rcell, double[:, ::1] rcbo,
+                     double rmin=1.0e-4):
+    """Return ``(bi, bj, rev, pidx)`` for ordered bond-order neighbour pairs.
+
+    Only minimum-image pairs with ``rmin < r <= rcbo[i, j]`` are kept; both
+    directions are emitted because the dense bond-order matrices are
+    symmetric and the energy sums over ordered pairs.  ``rev[e]`` is the
+    index of the reverse edge ``(bj[e], bi[e])`` and ``pidx`` is a dense
+    ``(n, n)`` int32 lookup table (``-1`` where absent) used to gather
+    angle/torsion bond orders.  This is the sparse counterpart of GULP's
+    neighbour-list bond-order loop.
+    """
+    cdef int n = positions.shape[0]
+    cdef int i, j, e
+    cdef double dx, dy, dz, fx, fy, fz, vx, vy, vz, r
+    cdef list BI = [], BJ = []
+    cdef cnp.ndarray[cnp.int32_t, ndim=2] pidx = np.full((n, n), -1, dtype=np.int32)
+
+    for i in range(n):
+        for j in range(n):
+            if i == j:
+                continue
+            dx = positions[j, 0] - positions[i, 0]
+            dy = positions[j, 1] - positions[i, 1]
+            dz = positions[j, 2] - positions[i, 2]
+            fx = dx * rcell[0, 0] + dy * rcell[1, 0] + dz * rcell[2, 0]
+            fy = dx * rcell[0, 1] + dy * rcell[1, 1] + dz * rcell[2, 1]
+            fz = dx * rcell[0, 2] + dy * rcell[1, 2] + dz * rcell[2, 2]
+            if fx > 0.5:
+                fx -= 1.0
+            elif fx < -0.5:
+                fx += 1.0
+            if fy > 0.5:
+                fy -= 1.0
+            elif fy < -0.5:
+                fy += 1.0
+            if fz > 0.5:
+                fz -= 1.0
+            elif fz < -0.5:
+                fz += 1.0
+            vx = fx * cell[0, 0] + fy * cell[1, 0] + fz * cell[2, 0]
+            vy = fx * cell[0, 1] + fy * cell[1, 1] + fz * cell[2, 1]
+            vz = fx * cell[0, 2] + fy * cell[1, 2] + fz * cell[2, 2]
+            r = c_sqrt(vx * vx + vy * vy + vz * vz)
+            if r > rmin and r <= rcbo[i, j]:
+                pidx[i, j] = len(BI)
+                BI.append(i)
+                BJ.append(j)
+
+    cdef int m = len(BI)
+    cdef cnp.ndarray[cnp.int32_t, ndim=1] rev = np.empty(m, dtype=np.int32)
+    for e in range(m):
+        rev[e] = pidx[BJ[e], BI[e]]
+
+    return (np.asarray(BI, dtype=np.int32).reshape(-1),
+            np.asarray(BJ, dtype=np.int32).reshape(-1),
+            rev, pidx)
+
+
+# ---------------------------------------------------------------------------
 # charge equilibration (QEQ)
 # ---------------------------------------------------------------------------
 cdef inline double _qtap(double r, double rmax) noexcept:

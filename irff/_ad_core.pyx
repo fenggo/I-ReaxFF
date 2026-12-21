@@ -45,6 +45,8 @@ cdef enum:
     OP_MATMUL = 25
     OP_INDEX = 26
     OP_STACK = 27
+    OP_SCATTER = 28
+    OP_PGATHER = 29
 
 
 cdef class _Op:
@@ -704,6 +706,19 @@ cdef void _apply(Tape t, _Op op) except *:
             _accum(vi, g[tuple(idx)])
         return
 
+    if op.code == OP_SCATTER:
+        # forward: np.add.at(out, idx, x); backward: x.grad += out.grad[idx]
+        va = <Var>t.pool[op.a]
+        np.add(va.grad, g[data], out=va.grad)
+        return
+
+    if op.code == OP_PGATHER:
+        # forward: gather with -1 sentinel -> 0; backward: scatter of valid
+        va = <Var>t.pool[op.a]
+        idx, ok = data[0], data[1]
+        np.add.at(va.grad, idx[ok], g[ok])
+        return
+
 
 cdef object _pow_grad_a(cnp.ndarray g, cnp.ndarray a, object b):
     """d/da of a**b, guarding non-positive bases and b == 0."""
@@ -714,6 +729,37 @@ cdef object _pow_grad_a(cnp.ndarray g, cnp.ndarray a, object b):
     safe = np.where(valid, a, 1.0)
     ga = g * b * np.power(safe, b - 1.0)
     return np.where(valid, ga, 0.0)
+
+
+def scatter(x, idx, n):
+    """Scatter edge values onto atoms: ``out[a] = sum(x[e] for idx[e]==a)``."""
+    cdef Tape tape = x.tape if isinstance(x, Var) else None
+    cdef Var xv = _as_var(x, tape)
+    cdef object idxv = np.asarray(idx, dtype=np.intp)
+    cdef Var out
+    cdef object val = np.zeros((n,) + tuple((<object>xv.value).shape[1:]),
+                               dtype=np.float64)
+    np.add.at(val, idxv, xv.value)
+    if tape is None or (isinstance(x, Var) and (<Var>x).is_const):
+        return Var(val)
+    out = _new_var(val, tape)
+    _record(tape, OP_SCATTER, out, xv, None, False, True, idxv)
+    return out
+
+
+def pgather(x, idx):
+    """Gather edges by index, returning 0 where ``idx == -1``."""
+    cdef Tape tape = x.tape if isinstance(x, Var) else None
+    cdef Var xv = _as_var(x, tape)
+    cdef object idxv = np.asarray(idx, dtype=np.intp)
+    cdef object ok = idxv >= 0
+    cdef object val = np.where(ok, xv.value[np.maximum(idxv, 0)], 0.0)
+    cdef Var out
+    if tape is None or (isinstance(x, Var) and (<Var>x).is_const):
+        return Var(val)
+    out = _new_var(val, tape)
+    _record(tape, OP_PGATHER, out, xv, None, False, True, (idxv, ok))
+    return out
 
 
 # friendly aliases
