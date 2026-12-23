@@ -196,7 +196,9 @@ def read_gulp_lib(libfile):
                 p['coa3'] = float(line[5])
                 p['coa4'] = float(line[6])
     for line in data('reaxff3_hbond'):
-        hb = '%s-%s-%s' % (line[0], line[1], line[2])
+        # GULP writes "H core i core k core" (see reaxfflib.py), while the
+        # neighbour list / get_phb use the physical order (i, H, k).
+        hb = '%s-%s-%s' % (line[1], line[0], line[2])
         hbs.append(hb)
         unit = 1.0
         for i, nm in enumerate(['rohb', 'Dehb', 'hb1', 'hb2']):

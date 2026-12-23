@@ -366,3 +366,50 @@ def test_get_bond_energy_compat(atoms):
     pv = tape.variable(prep['positions'])
     comp = ir._energy(pv, prep, return_components=True)
     assert abs(eb - float(comp['ebond'].value)) < 1e-10
+
+
+def test_energy_components_and_hbond_feature_vector():
+    """14-component feature order, no zpe, and GULP-style H-bond probes."""
+    from ase import Atoms
+    from irff.irff import IRFF, get_feature, _hbond_triple
+
+    a = Atoms('CHO', positions=[[0, 0, 0], [1.1, 0, 0], [3.5, 0, 0]],
+              cell=[16, 16, 16], pbc=True)
+    ir = IRFF(libfile=FFIELD, nn=True, CalStress=False)
+    e = ir.energy_components(a)
+    assert abs(ir._engine.zpe) > 1.0  # ffield.json carries a large zpe offset
+    assert len(e) == 14
+    assert abs(e[0] - sum(e[1:])) < 1e-9
+    a.calc = ir
+    assert abs(e[0] - a.get_potential_energy() + ir._engine.zpe) < 1e-6
+    assert e[11] < 0.0  # physical C-H...O hydrogen bond is active
+
+    feats = ir.feature_vector(a)
+    assert len(feats) == 4 and all(len(v) == 14 for v in feats)
+    e_cho, e_chn, e_chc = feats[1:]
+    assert abs(e_cho[11]) > abs(e[11])
+    assert abs(e_chn[11]) < 1e-12 and abs(e_chc[11]) < 1e-12
+    assert get_feature(a, libfile=FFIELD, hbond_target='cho')[11] == pytest.approx(e_cho[11])
+    assert _hbond_triple('cho') == ('C', 'H', 'O')
+    assert _hbond_triple('O-H-C') == ('O', 'H', 'C')
+
+
+def test_gulp_lib_hbond_triple_order(tmp_path):
+    """GULP writes 'H core i core k core'; keys must be (i, H, k)."""
+    from irff._gulplib import read_gulp_lib
+
+    src = os.path.join(os.path.dirname(HERE), 'examples',
+                       'example_phonon', 'reaxff_nn.lib')
+    lines = open(src).read().splitlines()
+    idx = next(i for i, line in enumerate(lines)
+               if line.startswith('reaxff4_torsion'))
+    lines.insert(idx,
+                 'H core C core O core   2.06016421  -1.18492371  2.72  19.64')
+    lib = tmp_path / 'reaxff_nn.lib'
+    lib.write_text('\n'.join(lines) + '\n')
+    d = read_gulp_lib(str(lib))
+    assert 'Dehb_C-H-O' in d['p']
+    assert 'Dehb_H-C-O' not in d['p']
+    assert d['p']['Dehb_C-H-O'] == pytest.approx(-1.18492371)
+
+

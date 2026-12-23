@@ -21,6 +21,8 @@ from ase import Atoms
 from ase.calculators.calculator import Calculator, all_changes
 from ase.optimize import BFGS
 
+_KCAL = 4.3364432032e-2      # eV per kcal/mol (matches irff_np.unit)
+
 from . import _ad as A
 from .irff_np import IRFF_NP
 try:
@@ -980,6 +982,78 @@ class IRFF(Calculator):
             self.results['stress'] = stress.flat[[0, 4, 8, 5, 2, 1]]
         return self.results
 
+    # -- feature extraction (GULP get_reax_energy-compatible) --------------
+    def _components_from_prep(self, prep, dehb_override=None):
+        """Evaluate the 14 energy terms from a prepared geometry."""
+        if dehb_override is not None:
+            prep = dict(prep)
+            P = dict(prep['P'])
+            if 'Dehb' in P:
+                sym = self._engine.atom_name
+                dehb = np.zeros_like(np.asarray(P['Dehb'], dtype=np.float64))
+                for t, (hi, hj, hk) in enumerate(prep['hbs']):
+                    key = (sym[hi], sym[hj], sym[hk])
+                    dehb[t] = dehb_override.get(key, 0.0)
+                P['Dehb'] = dehb
+            prep['P'] = P
+        tape = A.Tape()
+        pv = tape.variable(prep['positions'])
+        comp = self._energy(pv, prep, return_components=True)
+        val = lambda v: float(v.value) if hasattr(v, 'value') else float(v)
+        terms = [val(comp[k]) for k in (
+            'ebond', 'elone', 'eover', 'eunder', 'eang', 'epen',
+            'etcon', 'etor', 'efcon', 'evdw', 'ehb', 'ecoul', 'eself')]
+        return (sum(terms),) + tuple(terms)
+
+    def energy_components(self, atoms=None, dehb_override=None):
+        """Return GULP's 14 ReaxFF energy components for one geometry (eV).
+
+        The order matches ``irff.md.gulp.get_reax_energy()``::
+
+            (etot, ebond, elone, eover, eunder, eang, epen, tconj,
+             etor, fconj, evdw, ehb, ecl, esl)
+
+        ``etot`` is the plain sum of the 13 terms, **without the atomic
+        reference offset (zpe)**.  ``dehb_override`` maps hydrogen-bond
+        triples ``(sym_i, sym_j, sym_k)`` (j = H, as in ``get_neighbors``)
+        to a ``Dehb`` value; when given, every other triple's ``Dehb`` is
+        zeroed, reproducing a GULP ``generate_hbond_lib()`` probe without
+        writing or reading any force-field files.  No gradients are evaluated
+        and the geometry is never relaxed.
+        """
+        if atoms is None:
+            atoms = self.atoms
+        symbols = tuple(atoms.get_chemical_symbols())
+        if self._engine is None or symbols != self._engine_symbols:
+            self._setup_engine(atoms)
+        return self._components_from_prep(
+            self._prepare(atoms), dehb_override=dehb_override)
+
+    def feature_vector(self, atoms=None,
+                       hbond_targets=('cho', 'chn', 'chc'),
+                       hbond_energy=-10.0 * _KCAL):
+        """Return ``(e, e_cho, e_chn, e_chc)`` for one geometry.
+
+        Each element is a 14-tuple in :meth:`energy_components` order.  The
+        three hydrogen-bond probes mirror GULP's ``get_hbond_feature()``: only
+        the C-H-X term retains a ``Dehb`` of *hbond_energy* (default
+        ``-10 kcal/mol`` in eV, the value used by ``generate_hbond_lib``), all
+        other H-bond terms are zeroed.  ``_prepare`` (QEQ, neighbour lists)
+        runs once for all four evaluations.
+        """
+        if atoms is None:
+            atoms = self.atoms
+        symbols = tuple(atoms.get_chemical_symbols())
+        if self._engine is None or symbols != self._engine_symbols:
+            self._setup_engine(atoms)
+        prep = self._prepare(atoms)
+        feats = [self._components_from_prep(prep)]
+        for target in hbond_targets:
+            key = _hbond_triple(target)
+            feats.append(self._components_from_prep(
+                prep, dehb_override={key: hbond_energy}))
+        return tuple(feats)
+
     def get_bond_energy(self, atoms=None):
         """Compatibility hook for the active-learning MD driver (IRMD).
 
@@ -1076,8 +1150,45 @@ class IRFF(Calculator):
 
 
 # ---------------------------------------------------------------------------
-# gpevo-friendly helper
+# gpevo-friendly helpers
 # ---------------------------------------------------------------------------
+_HBOND_TRIPLES = {'cho': ('C', 'H', 'O'), 'chn': ('C', 'H', 'N'),
+                  'chc': ('C', 'H', 'C')}
+
+
+def _hbond_triple(target):
+    """Resolve 'cho'/'chn'/'chc' or a 3-symbol sequence to a hbs key."""
+    if isinstance(target, str):
+        key = _HBOND_TRIPLES.get(target.strip().lower())
+        if key is not None:
+            return key
+        parts = target.replace('-', ' ').split()
+    else:
+        parts = list(target)
+    if len(parts) == 3:
+        return tuple(str(p).capitalize() for p in parts)
+    raise ValueError(f'unknown hydrogen-bond target {target!r}; '
+                     'use cho/chn/chc or a 3-symbol triple')
+
+
+def get_feature(atoms, libfile='ffield.json', nn=True, hbond_target=None,
+                hbond_energy=-10.0 * _KCAL):
+    """Single-point ReaxFF feature for ``atoms`` in GULP's 14-component form.
+
+    ``hbond_target`` is None for the physical energy components, or one of
+    ``'cho'``/``'chn'``/``'chc'`` to reproduce GULP's single-term H-bond
+    probe.  This is a convenience wrapper around :class:`IRFF`'s
+    :meth:`~IRFF.energy_components`; callers computing all four vectors for
+    one geometry should use :meth:`~IRFF.feature_vector` so the QEQ and
+    neighbour lists are built only once.
+    """
+    calc = IRFF(libfile=libfile, nn=nn, CalStress=False)
+    override = None
+    if hbond_target is not None:
+        override = {_hbond_triple(hbond_target): hbond_energy}
+    return calc.energy_components(atoms, dehb_override=override)
+
+
 def opt(atoms, calc=None, steps=1000, fmax=0.05, optimizer=BFGS,
         logfile=None, **kwargs):
     """Relax ``atoms`` with an ASE optimizer using an attached calculator.
